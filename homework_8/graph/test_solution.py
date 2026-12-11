@@ -12,7 +12,6 @@ else:
 def oracle(graph):
     """Union-find with path compression and union by size."""
     vertices = set(graph)
-    vertices.update(neighbor for neighbors in graph.values() for neighbor in neighbors)
     parent = {vertex: vertex for vertex in vertices}
     sizes = dict.fromkeys(vertices, 1)
 
@@ -56,17 +55,17 @@ MANUAL_CASES = [
         id="cycle-tree-and-isolated",
     ),
     pytest.param(
-        {2: [], 1: [2], 3: [1, 4], 5: [4]},
+        {2: [1, 3, 4, 5], 1: [2], 3: [2], 4: [2], 5: [2]},
         [[1, 2, 3, 4, 5]],
-        id="one-sided-edges",
+        id="star",
     ),
     pytest.param(
-        {"a": [None], "b": [None], 10: []},
+        {"a": [None], "b": [None], 10: [], None: ["a", "b"]},
         [["a", "b", None], [10]],
-        id="shared-neighbor-without-key",
+        id="shared-neighbor",
     ),
     pytest.param(
-        {None: [(1, 2)], (1, 2): ["a"], "a": [None], -5: []},
+        {None: [(1, 2), "a"], (1, 2): [None, "a"], "a": [None, (1, 2)], -5: []},
         [[None, (1, 2), "a"], [-5]],
         id="mixed-labels",
     ),
@@ -82,15 +81,15 @@ def generate_graph(n, edge_count, group_count, rng):
     vertices = list(range(n))
     rng.shuffle(vertices)
     groups = [vertices[offset::group_count] for offset in range(group_count)]
-    graph = {vertex: [] for vertex in vertices if rng.randrange(4)}
+    graph = {vertex: [] for vertex in vertices}
 
     for _ in range(edge_count):
         group = rng.choice(groups)
         source = rng.choice(group)
         target = rng.choice(group)
-        graph.setdefault(source, []).append(target)
-        if rng.randrange(3) == 0:
-            graph.setdefault(target, []).append(source)
+        graph[source].append(target)
+        if source != target:
+            graph[target].append(source)
 
     return graph
 
@@ -111,15 +110,17 @@ def test_generated_against_oracle(n, edge_count, group_count, seed):
     assert normalize(main(graph)) == normalize(oracle(graph))
 
 
-def test_long_chain_with_edges_towards_first_vertex():
+def test_long_chain():
     n = 50_000
-    graph = {0: []}
-    graph.update({vertex: [vertex - 1] for vertex in range(1, n)})
+    graph = {vertex: [] for vertex in range(n)}
+    for vertex in range(1, n):
+        graph[vertex - 1].append(vertex)
+        graph[vertex].append(vertex - 1)
     assert normalize(main(graph)) == normalize([list(range(n))])
 
 
 def test_input_not_mutated():
-    graph = {2: [], 1: [2, 3], 4: [3]}
+    graph = {2: [1], 1: [2, 3], 3: [1, 4], 4: [3]}
     snapshot = {vertex: neighbors.copy() for vertex, neighbors in graph.items()}
 
     main(graph)

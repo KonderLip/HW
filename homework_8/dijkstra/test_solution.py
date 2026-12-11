@@ -1,4 +1,5 @@
 import random
+from fractions import Fraction
 from math import inf, nan
 
 import pytest
@@ -90,6 +91,24 @@ def test_manual(graph, start, expected):
 def test_fractional_weights():
     graph = {0: [(1, 0.1), (2, 0.4)], 1: [(2, 0.2)], 2: [(3, -0.0)]}
     assert main(graph, 0) == pytest.approx({0: 0, 1: 0.1, 2: 0.3, 3: 0.3})
+
+
+def test_zero_float_preserves_large_integer_distance():
+    weight = 2**53 + 1
+    graph = {0: [(1, weight)], 1: [(2, 0.0)]}
+    assert main(graph, 0) == {0: 0, 1: weight, 2: weight}
+
+
+def test_sum_of_finite_floats_beyond_float_range():
+    weight = 1e308
+    graph = {0: [(1, weight)], 1: [(2, weight)], 3: []}
+    assert main(graph, 0) == {0: 0, 1: int(weight), 2: 2 * int(weight), 3: inf}
+
+
+def test_large_integer_with_fractional_edge():
+    weight = 10**400
+    graph = {0: [(1, weight), (2, weight + 1)], 1: [(2, 0.5)]}
+    assert main(graph, 0) == {0: 0, 1: weight, 2: Fraction(2 * weight + 1, 2)}
 
 
 @pytest.mark.parametrize("graph", [{}, {0: [(1, 5)]}])

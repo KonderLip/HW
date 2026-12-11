@@ -1,3 +1,4 @@
+from fractions import Fraction
 from heapq import heappop, heappush
 from itertools import count
 from math import inf
@@ -6,14 +7,15 @@ from typing import Hashable, TypeVar
 
 Vertex = TypeVar("Vertex", bound=Hashable)
 Weight = int | float
+Distance = int | float | Fraction
 
 
 def main(
     graph: dict[Vertex, list[tuple[Vertex, Weight]]],
     start: Vertex,
-) -> dict[Vertex, Weight]:
+) -> dict[Vertex, Distance]:
     """Return the shortest distances from start to all vertices."""
-    distances: dict[Vertex, Weight] = {vertex: inf for vertex in graph}
+    distances: dict[Vertex, Distance] = {vertex: inf for vertex in graph}
     for edges in graph.values():
         for neighbor, weight in edges:
             if not 0 <= weight < inf:
@@ -25,18 +27,29 @@ def main(
 
     distances[start] = 0
     sequence = count()
-    heap: list[tuple[Weight, int, Vertex]] = [(0, next(sequence), start)]
+    heap: list[tuple[int | Fraction, int, Vertex]] = [(0, next(sequence), start)]
     while heap:
         distance, _, vertex = heappop(heap)
         if distance != distances[vertex]:
             continue
 
         for neighbor, weight in graph.get(vertex, ()):
-            new_distance = distance + weight
+            edge_weight = Fraction(weight) if isinstance(weight, float) else weight
+            new_distance = distance + edge_weight
             if new_distance < distances[neighbor]:
                 distances[neighbor] = new_distance
                 heappush(heap, (new_distance, next(sequence), neighbor))
 
+    for vertex, distance in distances.items():
+        if isinstance(distance, Fraction):
+            if distance.denominator == 1:
+                distances[vertex] = distance.numerator
+            else:
+                try:
+                    distances[vertex] = float(distance)
+                except OverflowError:
+                    # Keep the exact fraction when it is too large for float.
+                    pass
     return distances
 
 
