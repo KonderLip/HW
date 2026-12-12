@@ -2,13 +2,10 @@ import json
 from unittest.mock import Mock
 
 import pytest
-from fastapi.testclient import TestClient
 
 from dependencies import get_moderation_service
 from main import app
 from services.moderation import ModerationService
-
-client = TestClient(app)
 
 
 @pytest.fixture
@@ -34,12 +31,12 @@ def payload():
         (False, 0, False),
     ],
 )
-def test_predict(payload, is_verified_seller, images_qty, expected):
+async def test_predict(client, payload, is_verified_seller, images_qty, expected):
     payload.update(
         is_verified_seller=is_verified_seller,
         images_qty=images_qty,
     )
-    response = client.post("/predict", json=payload)
+    response = await client.post("/predict", json=payload)
 
     assert response.status_code == 200
     assert response.json() is expected
@@ -48,13 +45,18 @@ def test_predict(payload, is_verified_seller, images_qty, expected):
 @pytest.mark.parametrize(
     "field",
     [
-        "seller_id", "is_verified_seller", "item_id",
-        "name", "description", "category", "images_qty",
+        "seller_id",
+        "is_verified_seller",
+        "item_id",
+        "name",
+        "description",
+        "category",
+        "images_qty",
     ],
 )
-def test_predict_missing_field(payload, field):
+async def test_predict_missing_field(client, payload, field):
     del payload[field]
-    response = client.post("/predict", json=payload)
+    response = await client.post("/predict", json=payload)
 
     assert response.status_code == 400
     assert response.json()["detail"][0]["loc"] == ["body", field]
@@ -77,17 +79,17 @@ def test_predict_missing_field(payload, field):
         ("name", ""),
     ],
 )
-def test_predict_validation(payload, field, value):
+async def test_predict_validation(client, payload, field, value):
     payload[field] = value
-    response = client.post("/predict", json=payload)
+    response = await client.post("/predict", json=payload)
 
     assert response.status_code == 400
     assert response.json()["detail"][0]["loc"] == ["body", field]
 
 
 @pytest.mark.parametrize("headers", [{}, {"Content-Type": "text/plain"}])
-def test_predict_invalid_content_type(payload, headers):
-    response = client.post(
+async def test_predict_invalid_content_type(client, payload, headers):
+    response = await client.post(
         "/predict", content=json.dumps(payload), headers=headers
     )
 
@@ -95,9 +97,10 @@ def test_predict_invalid_content_type(payload, headers):
     assert "detail" in response.json()
 
 
-def test_predict_invalid_json():
-    response = client.post(
-        "/predict", content=b'{"item_id":',
+async def test_predict_invalid_json(client):
+    response = await client.post(
+        "/predict",
+        content=b'{"item_id":',
         headers={"Content-Type": "application/json"},
     )
 
@@ -105,14 +108,14 @@ def test_predict_invalid_json():
     assert "detail" in response.json()
 
 
-def test_predict_empty_body():
-    response = client.post("/predict", json={})
+async def test_predict_empty_body(client):
+    response = await client.post("/predict", json={})
 
     assert response.status_code == 400
     assert len(response.json()["detail"]) == 7
 
 
-def test_predict_internal_error(payload, monkeypatch):
+async def test_predict_internal_error(client, payload, monkeypatch):
     service = Mock(spec=ModerationService)
     service.predict.side_effect = RuntimeError("Something went wrong")
 
@@ -121,7 +124,7 @@ def test_predict_internal_error(payload, monkeypatch):
         get_moderation_service,
         lambda: service,
     )
-    response = client.post("/predict", json=payload)
+    response = await client.post("/predict", json=payload)
 
     assert response.status_code == 500
     assert response.json() == {"detail": "Internal server error"}

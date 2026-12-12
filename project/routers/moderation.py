@@ -1,12 +1,23 @@
 from typing import Annotated
 
+import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from dependencies import get_moderation_service
-from services.moderation import ModerationService
+from dependencies import get_connection, get_moderation_service
+from services.moderation import ItemNotFoundError, ModerationService
 
 router = APIRouter()
+
+Connection = Annotated[asyncpg.Connection, Depends(get_connection)]
+Service = Annotated[ModerationService, Depends(get_moderation_service)]
+Id = Annotated[int, Field(gt=0, le=2_147_483_647)]
+
+
+class ItemRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    item_id: Id
 
 
 class PredictRequest(BaseModel):
@@ -38,7 +49,7 @@ def require_json(request: Request) -> None:
 )
 async def predict(
     request: PredictRequest,
-    service: Annotated[ModerationService, Depends(get_moderation_service)],
+    service: Service,
 ) -> bool:
     try:
         return service.predict(
@@ -50,3 +61,18 @@ async def predict(
             status_code=500,
             detail="Internal server error",
         ) from exc
+
+
+@router.post(
+    "/simple_predict",
+    response_model=bool,
+    response_description="True: approved; False: violation detected",
+    dependencies=[Depends(require_json)],
+)
+async def simple_predict(
+    request: ItemRequest, connection: Connection, service: Service
+) -> bool:
+    try:
+        return await service.simple_predict(connection, request.item_id)
+    except ItemNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
