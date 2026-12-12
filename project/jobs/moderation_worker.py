@@ -1,7 +1,9 @@
 import asyncio
 import json
 import logging
+import os
 import random
+import signal
 from base64 import b64encode
 from datetime import UTC, datetime
 
@@ -152,39 +154,60 @@ async def process_message(
     await consumer.commit({partition: msg.offset + 1})
 
 
+async def consume(
+    pool: asyncpg.Pool, service: ModerationService, stop: asyncio.Event
+) -> None:
+    async with kafka_producer() as producer:
+        consumer = AIOKafkaConsumer(
+            REQUESTS_TOPIC,
+            bootstrap_servers=KAFKA_BOOTSTRAP,
+            group_id="moderation-worker",
+            client_id=f"worker-{os.getpid()}",
+            enable_auto_commit=False,
+            auto_offset_reset="earliest",
+        )
+        try:
+            await consumer.start()
+            while not stop.is_set():
+                batches = await consumer.getmany(timeout_ms=500, max_records=1)
+                for batch in batches.values():
+                    for msg in batch:
+                        if stop.is_set():
+                            return
+                        await process_message(pool, service, consumer, producer, msg)
+        finally:
+            await consumer.stop()
+
+
 async def main():
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def request_shutdown(signum, frame):
+        # Текущая обработка и commit должны завершиться до закрытия клиента.
+        loop.call_soon_threadsafe(stop.set)
+
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+
     service = get_moderation_service()
     async with create_pool() as pool:
-        while True:
-            consumer = AIOKafkaConsumer(
-                REQUESTS_TOPIC,
-                bootstrap_servers=KAFKA_BOOTSTRAP,
-                group_id="moderation-worker",
-                enable_auto_commit=False,
-                auto_offset_reset="earliest",
-            )
+        while not stop.is_set():
             try:
-                async with kafka_producer() as producer:
-                    await consumer.start()
-                    async for msg in consumer:
-                        await process_message(pool, service, consumer, producer, msg)
+                await consume(pool, service, stop)
             except (
                 KafkaError,
                 asyncpg.PostgresError,
                 asyncpg.InterfaceError,
                 OSError,
             ) as exc:
-                logger.warning(
-                    "Ошибка воркера: %s. Переподключение через 5 секунд", exc
-                )
-                await asyncio.sleep(5)
-            finally:
-                await consumer.stop()
+                logger.warning("Ошибка воркера: %s", exc)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=5)
+                except TimeoutError:
+                    pass
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+    asyncio.run(main())

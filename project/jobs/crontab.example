@@ -1,1 +1,2 @@
 */5 * * * * cd /home/student/HW/project && /home/student/HW/project/.venv/bin/python -m jobs.moderation_monitor >> /home/student/HW/project/logs/cron.log 2>&1
+15 3 * * * cd /home/student/HW/project && /home/student/HW/project/.venv/bin/python -m jobs.outbox_cleanup >> /home/student/HW/project/logs/outbox_cleanup.log 2>&1
