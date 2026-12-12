@@ -1,0 +1,190 @@
+import asyncio
+import json
+import logging
+import random
+from base64 import b64encode
+from datetime import UTC, datetime
+
+import asyncpg
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
+from aiokafka.errors import KafkaError
+from pydantic import ValidationError
+
+from database import create_pool
+from dependencies import get_moderation_service
+from jobs.kafka import kafka_producer
+from repositories import outbox, tasks
+from schemas import ModerationEvent
+from services.moderation import ItemNotFoundError, ModerationService
+from settings import DLQ_TOPIC, KAFKA_BOOTSTRAP, REQUESTS_TOPIC
+
+logger = logging.getLogger(__name__)
+MAX_ATTEMPTS = 3
+BASE_DELAY = 0.5
+MAX_DELAY = 10.0
+JITTER = 0.25
+
+
+class TemporaryModerationError(Exception):
+    pass
+
+
+class PermanentModerationError(Exception):
+    pass
+
+
+def backoff_delay(attempt: int) -> float:
+    return min(BASE_DELAY * 2**attempt, MAX_DELAY) + random.uniform(0, JITTER)
+
+
+async def handle_event(
+    pool: asyncpg.Pool, event: ModerationEvent, service: ModerationService
+) -> None:
+    try:
+        async with pool.acquire() as connection, connection.transaction():
+            if not await tasks.register_event(connection, event.event_id):
+                logger.info("Пропускаем дубль события %s", event.event_id)
+                return
+
+            approved = await service.simple_predict(connection, event.item_id)
+            updated = await tasks.complete_task(
+                connection, event.task_id, event.item_id, is_violation=not approved
+            )
+            if not updated:
+                raise PermanentModerationError("Нет ожидающей задачи для объявления")
+    except ItemNotFoundError as exc:
+        raise PermanentModerationError(str(exc)) from exc
+    except (
+        OSError,  # Включает TimeoutError и ошибки соединения.
+        asyncpg.PostgresConnectionError,
+        asyncpg.OperatorInterventionError,
+        asyncpg.TooManyConnectionsError,
+        asyncpg.TransactionRollbackError,
+        asyncpg.InterfaceError,
+    ) as exc:
+        raise TemporaryModerationError(str(exc) or type(exc).__name__) from exc
+
+
+async def handle_with_retry(
+    pool: asyncpg.Pool, event: ModerationEvent, service: ModerationService
+) -> tuple[Exception, int] | None:
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            await handle_event(pool, event, service)
+            return None
+        except PermanentModerationError as exc:
+            return exc, attempt + 1
+        except TemporaryModerationError as exc:
+            if attempt == MAX_ATTEMPTS - 1:
+                return exc, MAX_ATTEMPTS
+            logger.warning("Задача %s, попытка %s: %s", event.task_id, attempt + 1, exc)
+            await asyncio.sleep(backoff_delay(attempt))
+        except Exception as exc:
+            logger.exception("Непредвиденная ошибка задачи %s", event.task_id)
+            return exc, attempt + 1
+
+
+def original_message(raw: bytes | None):
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw.decode())
+    except UnicodeDecodeError:
+        return {"base64": b64encode(raw).decode()}
+    except (ValueError, RecursionError):
+        return raw.decode()
+
+
+async def send_to_dlq(
+    producer: AIOKafkaProducer, msg: ConsumerRecord, error: Exception, attempts: int
+) -> None:
+    payload = {
+        "original": original_message(msg.value),
+        "error_type": type(error).__name__,
+        "error": str(error) or type(error).__name__,
+        "attempts": attempts,
+        "failed_at": datetime.now(UTC).isoformat(),
+        "source": {
+            "topic": msg.topic,
+            "partition": msg.partition,
+            "offset": msg.offset,
+        },
+    }
+    await producer.send_and_wait(
+        DLQ_TOPIC, key=msg.key, value=json.dumps(payload).encode()
+    )
+
+
+async def process_message(
+    pool: asyncpg.Pool,
+    service: ModerationService,
+    consumer: AIOKafkaConsumer,
+    producer: AIOKafkaProducer,
+    msg: ConsumerRecord,
+) -> None:
+    try:
+        event = ModerationEvent.model_validate_json(msg.value or b"")
+    except ValidationError as exc:
+        reason = exc.errors()[0]
+        field = ".".join(map(str, reason["loc"])) or "payload"
+        error = PermanentModerationError(f"{field}: {reason['msg']}")
+        failure = (error, 1)
+        # Для повреждённого сообщения сверяем идентификаторы с исходной записью.
+        event = await outbox.find_event(pool, original_message(msg.value))
+    else:
+        failure = await handle_with_retry(pool, event, service)
+
+    if failure:
+        error, attempts = failure
+        if event is None:
+            await send_to_dlq(producer, msg, error, attempts)
+        else:
+            async with pool.acquire() as connection, connection.transaction():
+                if await tasks.register_event(connection, event.event_id):
+                    reason = str(error) or type(error).__name__
+                    await tasks.fail_task(
+                        connection, event.task_id, event.item_id, reason
+                    )
+                    await send_to_dlq(producer, msg, error, attempts)
+
+    # Подтверждаем только это сообщение и только после выхода из транзакции.
+    partition = TopicPartition(msg.topic, msg.partition)
+    await consumer.commit({partition: msg.offset + 1})
+
+
+async def main():
+    service = get_moderation_service()
+    async with create_pool() as pool:
+        while True:
+            consumer = AIOKafkaConsumer(
+                REQUESTS_TOPIC,
+                bootstrap_servers=KAFKA_BOOTSTRAP,
+                group_id="moderation-worker",
+                enable_auto_commit=False,
+                auto_offset_reset="earliest",
+            )
+            try:
+                async with kafka_producer() as producer:
+                    await consumer.start()
+                    async for msg in consumer:
+                        await process_message(pool, service, consumer, producer, msg)
+            except (
+                KafkaError,
+                asyncpg.PostgresError,
+                asyncpg.InterfaceError,
+                OSError,
+            ) as exc:
+                logger.warning(
+                    "Ошибка воркера: %s. Переподключение через 5 секунд", exc
+                )
+                await asyncio.sleep(5)
+            finally:
+                await consumer.stop()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

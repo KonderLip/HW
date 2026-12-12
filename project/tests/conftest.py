@@ -1,14 +1,23 @@
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import asyncpg
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+import settings
 from database import DATABASE_URL
 from main import app
 from repositories.items import create_item
 from repositories.users import create_user
+from services.tasks import enqueue
+
+
+@pytest.fixture(autouse=True)
+def logs_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "LOGS_DIR", tmp_path)
+    return tmp_path
 
 
 @pytest.fixture
@@ -78,3 +87,13 @@ async def item_id(make_item):
 )
 def invalid_body(request):
     return request.param
+
+
+@pytest.fixture
+async def task_id(connection, item_id):
+    return await enqueue(connection, item_id)
+
+
+@pytest.fixture
+def producer():
+    return AsyncMock()

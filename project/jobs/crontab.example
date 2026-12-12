@@ -1,0 +1,1 @@
+*/5 * * * * cd /home/student/HW/project && /home/student/HW/project/.venv/bin/python -m jobs.moderation_monitor >> /home/student/HW/project/logs/cron.log 2>&1
