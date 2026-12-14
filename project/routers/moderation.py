@@ -3,16 +3,25 @@ from typing import Annotated
 import asyncpg
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BeforeValidator
+from redis.exceptions import RedisError
 
-from dependencies import get_connection, get_moderation_service
-from repositories.tasks import get_result
-from schemas import Id, ItemRequest, ModerationResult, PredictRequest, TaskCreated
+from dependencies import get_connection, get_moderation_service, get_repository
+from repositories.moderation import ItemNotFoundError, ModerationRepository
+from schemas import (
+    ClosedItem,
+    Id,
+    ItemRequest,
+    ModerationResult,
+    PredictRequest,
+    TaskCreated,
+)
 from services.audit import log_prediction
-from services.moderation import ItemNotFoundError, ModerationService
+from services.moderation import ModerationService
 from services.tasks import enqueue
 
 router = APIRouter()
 
+Repository = Annotated[ModerationRepository, Depends(get_repository)]
 Connection = Annotated[asyncpg.Connection, Depends(get_connection)]
 Service = Annotated[ModerationService, Depends(get_moderation_service)]
 
@@ -38,7 +47,7 @@ async def predict(
     background_tasks: BackgroundTasks,
 ) -> bool:
     try:
-        result = service.predict(
+        result = await service.predict(
             is_verified_seller=request.is_verified_seller,
             images_qty=request.images_qty,
         )
@@ -60,12 +69,11 @@ async def predict(
 )
 async def simple_predict(
     request: ItemRequest,
-    connection: Connection,
     service: Service,
     background_tasks: BackgroundTasks,
 ) -> bool:
     try:
-        result = await service.simple_predict(connection, request.item_id)
+        result = await service.simple_predict(request.item_id)
     except ItemNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -93,10 +101,22 @@ def parse_task_id(value: str) -> int:
 
 @router.get("/moderation_result/{task_id}")
 async def moderation_result(
-    task_id: Annotated[Id, BeforeValidator(parse_task_id)], connection: Connection
+    task_id: Annotated[Id, BeforeValidator(parse_task_id)], repository: Repository
 ) -> ModerationResult:
-    result = await get_result(connection, task_id)
+    result = await repository.get_result(task_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    return ModerationResult(**result)
+    return result
+
+
+@router.post("/close", dependencies=[Depends(require_json)])
+async def close(request: ItemRequest, repository: Repository) -> ClosedItem:
+    try:
+        await repository.close_item(request.item_id)
+    except ItemNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RedisError as exc:
+        raise HTTPException(status_code=503, detail="Cache unavailable") from exc
+
+    return ClosedItem(item_id=request.item_id)

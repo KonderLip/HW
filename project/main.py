@@ -5,14 +5,17 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from cache import PredictionCache, create_redis
 from database import create_pool
+from repositories.moderation import ModerationRepository
 from routers.moderation import router
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with create_pool() as pool:
+    async with create_pool() as pool, create_redis() as redis:
         app.state.pool = pool
+        app.state.repository = ModerationRepository(pool, PredictionCache(redis))
         yield
 
 

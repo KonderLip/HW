@@ -7,6 +7,7 @@ fcntl = pytest.importorskip("fcntl")
 from jobs import moderation_monitor as monitor
 
 
+@pytest.mark.integration
 async def test_empty_queues(connection):
     metrics = await monitor.collect_metrics(connection)
     assert metrics == {
@@ -20,6 +21,7 @@ async def test_empty_queues(connection):
 
 
 @pytest.mark.parametrize(("age", "alert"), [(599, False), (600, False), (601, True)])
+@pytest.mark.integration
 async def test_metrics(connection, task_id, item_id, age, alert):
     async with connection.transaction():
         await connection.execute(

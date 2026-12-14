@@ -5,11 +5,12 @@ from unittest.mock import AsyncMock
 import asyncpg
 import pytest
 
-from repositories import outbox, tasks
+from repositories import outbox
 from services.moderation import ModerationService
 from services.tasks import enqueue
 
 
+@pytest.mark.integration
 async def test_async_predict(db_client, connection, item_id, monkeypatch):
     predict = AsyncMock()
     monkeypatch.setattr(ModerationService, "simple_predict", predict)
@@ -34,6 +35,7 @@ async def test_async_predict(db_client, connection, item_id, monkeypatch):
     assert datetime.fromisoformat(payload["created_at"]) == task["created_at"]
 
 
+@pytest.mark.integration
 async def test_missing_item(db_client, connection):
     response = await db_client.post("/async_predict", json={"item_id": 1})
     assert response.status_code == 404
@@ -41,20 +43,28 @@ async def test_missing_item(db_client, connection):
     assert await connection.fetchval("SELECT count(*) FROM outbox") == 0
 
 
+@pytest.mark.integration
 async def test_invalid_item_id(db_client, invalid_body):
     response = await db_client.post("/async_predict", json=invalid_body)
     assert response.status_code == 400
 
 
 @pytest.mark.parametrize("data", [b"", b"{", b'{"item_id":1}'])
+@pytest.mark.integration
 async def test_invalid_body_or_content_type(db_client, data):
     response = await db_client.post("/async_predict", content=data)
     assert response.status_code == 400
 
 
+@pytest.mark.integration
 async def test_rollback_on_outbox_failure(connection, item_id, monkeypatch):
     async def broken_insert(connection, event):
-        assert await tasks.get_result(connection, event.task_id) is not None
+        assert (
+            await connection.fetchval(
+                "SELECT id FROM moderation_results WHERE id = $1", event.task_id
+            )
+            == event.task_id
+        )
         await connection.execute("INSERT INTO outbox (topic) VALUES ('broken')")
 
     monkeypatch.setattr(outbox, "add_event", broken_insert)
@@ -73,13 +83,14 @@ async def test_rollback_on_outbox_failure(connection, item_id, monkeypatch):
         ("failed", None, "Ошибка модели"),
     ],
 )
+@pytest.mark.integration
 async def test_moderation_result(
-    db_client, connection, item_id, task_id, status, violation, error
+    db_client, connection, repository, item_id, task_id, status, violation, error
 ):
     if status == "completed":
-        await tasks.complete_task(connection, task_id, item_id, violation)
+        await repository.complete_task(connection, task_id, item_id, violation)
     elif status == "failed":
-        await tasks.fail_task(connection, task_id, item_id, error)
+        await repository.fail_task(connection, task_id, item_id, error)
 
     response = await db_client.get(f"/moderation_result/{task_id}")
     assert response.status_code == 200
@@ -91,6 +102,7 @@ async def test_moderation_result(
     }
 
 
+@pytest.mark.integration
 async def test_missing_task(db_client):
     response = await db_client.get("/moderation_result/1")
     assert response.status_code == 404
@@ -99,6 +111,7 @@ async def test_missing_task(db_client):
 @pytest.mark.parametrize(
     "value", ["0", "-1", "abc", "1.5", "1.0", "True", "2147483648"]
 )
+@pytest.mark.integration
 async def test_invalid_task_id(db_client, value):
     response = await db_client.get(f"/moderation_result/{value}")
     assert response.status_code == 400

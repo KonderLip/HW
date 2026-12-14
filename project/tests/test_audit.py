@@ -5,6 +5,7 @@ import pytest
 
 
 @pytest.mark.parametrize("endpoint", ["/simple_predict", "/predict"])
+@pytest.mark.integration
 async def test_audit(db_client, item_id, logs_dir, endpoint):
     body = {"item_id": item_id}
     if endpoint == "/predict":
@@ -29,6 +30,7 @@ async def test_audit(db_client, item_id, logs_dir, endpoint):
         assert record == {"item_id": item_id, "result": False, "endpoint": endpoint}
 
 
+@pytest.mark.integration
 async def test_audit_write_error(db_client, item_id, logs_dir):
     (logs_dir / "predictions.jsonl").mkdir()
     response = await db_client.post("/simple_predict", json={"item_id": item_id})

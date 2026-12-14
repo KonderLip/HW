@@ -8,6 +8,7 @@ from repositories.outbox import get_unpublished
 from services.tasks import enqueue
 
 
+@pytest.mark.integration
 async def test_publish_once(pool, connection, task_id, item_id, producer):
     assert await publish_batch(pool, producer) == 1
     published = await connection.fetchval("SELECT published_at FROM outbox")
@@ -22,6 +23,7 @@ async def test_publish_once(pool, connection, task_id, item_id, producer):
     assert json.loads(kwargs["value"])["task_id"] == task_id
 
 
+@pytest.mark.integration
 async def test_failed_batch_can_be_republished(
     pool, connection, task_id, item_id, producer
 ):
@@ -35,6 +37,7 @@ async def test_failed_batch_can_be_republished(
     assert await publish_batch(pool, producer) == 2
 
 
+@pytest.mark.integration
 async def test_second_relay_skips_locked_row(
     pool, connection, task_id, item_id, producer
 ):

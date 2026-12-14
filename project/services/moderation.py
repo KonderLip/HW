@@ -1,32 +1,24 @@
+import asyncio
+import random
+
 import asyncpg
 
-from repositories.items import get_prediction_data
 from repositories.moderation import ModerationRepository
 
 
-class ItemNotFoundError(Exception):
-    pass
+async def model_delay() -> None:
+    await asyncio.sleep(random.uniform(0.1, 6.0))
 
 
 class ModerationService:
     def __init__(self, repository: ModerationRepository):
         self.repository = repository
 
-    def predict(
-        self,
-        is_verified_seller: bool,
-        images_qty: int,
-    ) -> bool:
-        if is_verified_seller:
-            return True
-
-        return images_qty >= self.repository.min_images_for_unverified()
+    async def predict(self, is_verified_seller: bool, images_qty: int) -> bool:
+        await model_delay()
+        return is_verified_seller or images_qty >= 1
 
     async def simple_predict(
-        self, connection: asyncpg.Connection, item_id: int
+        self, item_id: int, connection: asyncpg.Connection | None = None
     ) -> bool:
-        item = await get_prediction_data(connection, item_id)
-        if item is None:
-            raise ItemNotFoundError(f"Item {item_id} not found")
-
-        return self.predict(item["is_verified"], item["images_qty"])
+        return await self.repository.get_prediction(item_id, self.predict, connection)

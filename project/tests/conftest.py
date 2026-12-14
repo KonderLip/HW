@@ -1,5 +1,5 @@
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import asyncpg
@@ -7,10 +7,13 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 import settings
+from cache import PredictionCache, create_redis
 from database import DATABASE_URL
 from main import app
 from repositories.items import create_item
+from repositories.moderation import ModerationRepository
 from repositories.users import create_user
+from services import moderation
 from services.tasks import enqueue
 
 
@@ -18,6 +21,28 @@ from services.tasks import enqueue
 def logs_dir(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "LOGS_DIR", tmp_path)
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def no_delay(monkeypatch):
+    monkeypatch.setattr(moderation, "model_delay", AsyncMock())
+
+
+@pytest.fixture
+async def cache():
+    prefix = f"test:{uuid4().hex}"
+    async with create_redis() as redis:
+        try:
+            yield PredictionCache(redis, prefix)
+        finally:
+            keys = [key async for key in redis.scan_iter(match=f"{prefix}:*")]
+            if keys:
+                await redis.delete(*keys)
+
+
+@pytest.fixture
+def repository(pool, cache):
+    return ModerationRepository(pool, cache)
 
 
 @pytest.fixture
@@ -43,7 +68,10 @@ async def connection(pool):
 
 
 @pytest.fixture
-async def client():
+async def client(monkeypatch):
+    monkeypatch.setattr(
+        app.state, "repository", Mock(spec=ModerationRepository), raising=False
+    )
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -51,7 +79,8 @@ async def client():
 
 
 @pytest.fixture
-async def db_client(client, pool, monkeypatch):
+async def db_client(client, pool, repository, monkeypatch):
+    app.state.repository = repository
     monkeypatch.setattr(app.state, "pool", pool, raising=False)
     return client
 

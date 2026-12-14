@@ -11,13 +11,19 @@ import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
 from aiokafka.errors import KafkaError
 from pydantic import ValidationError
+from redis.exceptions import RedisError
 
+from cache import PredictionCache, create_redis
 from database import create_pool
-from dependencies import get_moderation_service
 from jobs.kafka import kafka_producer
 from repositories import outbox, tasks
+from repositories.moderation import (
+    ItemClosedError,
+    ItemNotFoundError,
+    ModerationRepository,
+)
 from schemas import ModerationEvent
-from services.moderation import ItemNotFoundError, ModerationService
+from services.moderation import ModerationService
 from settings import DLQ_TOPIC, KAFKA_BOOTSTRAP, REQUESTS_TOPIC
 
 logger = logging.getLogger(__name__)
@@ -48,8 +54,13 @@ async def handle_event(
                 logger.info("Пропускаем дубль события %s", event.event_id)
                 return
 
-            approved = await service.simple_predict(connection, event.item_id)
-            updated = await tasks.complete_task(
+            try:
+                approved = await service.simple_predict(event.item_id, connection)
+            except ItemClosedError:
+                logger.info("Объявление %s уже закрыто", event.item_id)
+                return
+
+            updated = await service.repository.complete_task(
                 connection, event.task_id, event.item_id, is_violation=not approved
             )
             if not updated:
@@ -81,6 +92,9 @@ async def handle_with_retry(
                 return exc, MAX_ATTEMPTS
             logger.warning("Задача %s, попытка %s: %s", event.task_id, attempt + 1, exc)
             await asyncio.sleep(backoff_delay(attempt))
+        except RedisError:
+            # Не подтверждаем сообщение, если не удалось сбросить старый статус.
+            raise
         except Exception as exc:
             logger.exception("Непредвиденная ошибка задачи %s", event.task_id)
             return exc, attempt + 1
@@ -144,7 +158,7 @@ async def process_message(
             async with pool.acquire() as connection, connection.transaction():
                 if await tasks.register_event(connection, event.event_id):
                     reason = str(error) or type(error).__name__
-                    await tasks.fail_task(
+                    await service.repository.fail_task(
                         connection, event.task_id, event.item_id, reason
                     )
                     await send_to_dlq(producer, msg, error, attempts)
@@ -190,13 +204,15 @@ async def main():
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
 
-    service = get_moderation_service()
-    async with create_pool() as pool:
+    async with create_pool() as pool, create_redis() as redis:
+        repository = ModerationRepository(pool, PredictionCache(redis))
+        service = ModerationService(repository)
         while not stop.is_set():
             try:
                 await consume(pool, service, stop)
             except (
                 KafkaError,
+                RedisError,
                 asyncpg.PostgresError,
                 asyncpg.InterfaceError,
                 OSError,

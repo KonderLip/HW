@@ -18,6 +18,7 @@ async def old_rows(connection):
         """)
 
 
+@pytest.mark.integration
 async def test_retention(connection, old_rows):
     # В одной транзакции now() фиксирован, включая точную границу срока.
     async with connection.transaction():
@@ -48,6 +49,7 @@ async def test_retention(connection, old_rows):
         )
 
 
+@pytest.mark.integration
 async def test_busy_lock(pool, connection, old_rows):
     async with pool.acquire() as other, other.transaction():
         await other.execute("SELECT pg_advisory_xact_lock($1)", LOCK_ID)
@@ -60,6 +62,7 @@ async def test_busy_lock(pool, connection, old_rows):
     assert await connection.fetchval("SELECT count(*) FROM processed_events") == 0
 
 
+@pytest.mark.integration
 async def test_rollback_and_unlock(pool, connection, old_rows):
     await connection.execute("ALTER TABLE processed_events RENAME TO events_backup")
     with pytest.raises(asyncpg.UndefinedTableError):

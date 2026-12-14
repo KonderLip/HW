@@ -12,6 +12,11 @@ class ItemRequest(BaseModel):
     item_id: Id
 
 
+class ClosedItem(BaseModel):
+    item_id: Id
+    is_closed: Literal[True] = True
+
+
 class PredictRequest(BaseModel):
     model_config = ConfigDict(strict=True)
 

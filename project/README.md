@@ -23,7 +23,7 @@ sh docker/redpanda/create_topics.sh
 Зависимости `pgmigrate`, включая `psycopg2-binary`, уже указаны в
 `requirements.txt`. Флаг `--no-deps` позволяет избежать сборки `psycopg2` из исходников.
 
-Compose запускает PostgreSQL на порту `5435`, Redpanda на `9092` и
+Compose запускает PostgreSQL на порту `5435`, Redis на `6379`, Redpanda на `9092` и
 [Redpanda Console](http://localhost:8080) на `8080`. Скрипт создаёт топики
 `moderation.requests` (3 партиции) и `moderation.requests.dlq` (1 партиция).
 
@@ -40,10 +40,35 @@ Compose запускает PostgreSQL на порту `5435`, Redpanda на `909
 
 [Swagger UI](http://127.0.0.1:8000/docs) содержит схемы запросов и ответов.
 
-## Проверка фоновой модерации
+## Кэширование
+
+API и воркер используют общий Redis. Адрес задаётся переменной `REDIS_URL`
+(по умолчанию `redis://localhost:6379/0`). Перед чтением из PostgreSQL
+репозиторий проверяет кэш. На промахе он записывает найденный результат
+в Redis с TTL. Отсутствующие записи не кэшируются.
+
+| Данные | Ключ | TTL |
+| --- | --- | --- |
+| Решение для объявления, включая `false` | `moderation:item:<item_id>` | 5 минут |
+| Задача в статусе `pending` | `moderation:task:<task_id>` | 2 секунды |
+| Задача в статусе `completed` или `failed` | `moderation:task:<task_id>` | 10 минут |
+
+`POST /simple_predict` и воркер используют одно решение по `item_id`.
+При вызове модели задержка составляет от 0,1 до 6 секунд. Попадание в кэш
+позволяет пропустить вычисление. `POST /predict` проверяет данные из тела
+запроса, которые могут различаться даже при одинаковом `item_id`.
+
+При переходе задачи в `completed` или `failed` воркер сразу удаляет старый
+статус из Redis. Следующий `GET /moderation_result/{task_id}` заполняет кэш
+актуальным результатом. При промахе блокировка строки `FOR SHARE` действует
+до записи в кэш, чтобы параллельное изменение не оставило устаревший ключ.
+
+## Проверка предсказаний
 
 Пример создаёт объявление без изображений у неподтверждённого продавца.
-Команды выполняются последовательно в одном терминале с активным окружением.
+Два одинаковых запроса показывают время вычисления и время чтения из кэша.
+Затем создаётся задача для того же объявления. Команды выполняются в одном
+терминале с активным окружением.
 
 ```bash
 item_id=$(docker compose exec -T postgres psql -U postgres -d hw -qAt -v ON_ERROR_STOP=1 <<'SQL'
@@ -60,8 +85,12 @@ SQL
 
 api=http://127.0.0.1:8000
 body=$(printf '{"item_id":%s}' "$item_id")
-curl -fsS -H 'Content-Type: application/json' -d "$body" "$api/simple_predict"
-echo
+for i in 1 2; do
+    curl -fsS -w '  %{time_total} s\n' -H 'Content-Type: application/json' \
+        -d "$body" "$api/simple_predict"
+done
+docker compose exec -T redis redis-cli TTL "moderation:item:$item_id"
+
 task=$(curl -fsS -H 'Content-Type: application/json' -d "$body" "$api/async_predict")
 echo "$task"
 task_id=$(echo "$task" | python -c 'import json, sys; print(json.load(sys.stdin)["task_id"])')
@@ -75,6 +104,34 @@ curl -fsS "$api/moderation_result/$task_id"
   достаточно повторить последнюю команду. При статусе `failed` причина указана в `error_message`.
 
 Некорректный идентификатор даёт HTTP 400, отсутствующее объявление или задача — HTTP 404.
+
+## Закрытие объявления
+
+`POST /close` принимает JSON с единственным полем `item_id`. Например,
+для запроса `{"item_id": 7}` успешный ответ — `{"item_id": 7, "is_closed": true}`.
+Повторное закрытие возвращает тот же ответ.
+
+Сервис выставляет `items.is_closed`, удаляет все задачи объявления из
+`moderation_results`, отменяет неотправленные запросы в `outbox` и удаляет
+ключи объявления и его задач из Redis. Уже опубликованное событие для
+закрытого объявления воркер пропускает.
+
+Команды ниже закрывают объявление из примера и проверяют удаление результатов.
+
+```bash
+curl -fsS -H 'Content-Type: application/json' -d "$body" "$api/close"
+echo
+docker compose exec -T redis redis-cli EXISTS "moderation:item:$item_id" "moderation:task:$task_id"
+curl -i "$api/moderation_result/$task_id"
+```
+
+Команда `EXISTS` вернёт `0`. Запросы к удалённым задачам, а также
+`/simple_predict` и `/async_predict` для закрытого объявления вернут HTTP 404.
+
+При сбое чтения из Redis сервис обращается к PostgreSQL. Если удалить
+ключи при закрытии не удалось, транзакция откатывается и API возвращает
+HTTP 503. Воркер при сбое инвалидации откатывает изменение статуса
+и оставляет offset неподтверждённым для повторной доставки.
 
 ## Доставка событий
 
@@ -162,10 +219,20 @@ python -m jobs.outbox_cleanup
 
 ## Тесты
 
-Для тестов нужен только PostgreSQL. Фикстуры создают и удаляют отдельные схемы БД.
-Kafka producer и consumer заменены моками.
+Юнит-тесты запускаются без внешних сервисов.
 
 ```bash
-docker compose up -d --wait postgres
-python -m pytest -q
+python -m pytest -m "not integration" -q
 ```
+
+Для интеграционных тестов нужны PostgreSQL и Redis. Фикстуры используют
+отдельную схему PostgreSQL и уникальный префикс ключей Redis для каждого
+теста. Kafka заменена моками, задержка модели отключена.
+
+```bash
+docker compose up -d --wait postgres redis
+python -m pytest -m integration -q
+```
+
+Все тесты запускаются командой `python -m pytest -q`. Проверки монитора
+с `fcntl` выполняются в Linux или WSL.

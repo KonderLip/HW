@@ -5,6 +5,7 @@ from repositories.items import create_item, get_prediction_data
 from repositories.users import create_user
 
 
+@pytest.mark.integration
 async def test_create_user_and_item(connection):
     seller_id = await create_user(connection, "Иван", "Петров", True, 2)
     user = await connection.fetchrow("SELECT * FROM users WHERE id = $1", seller_id)
@@ -25,11 +26,13 @@ async def test_create_user_and_item(connection):
         "description": "Из дуба",
         "category": 3,
         "images_qty": 5,
+        "is_closed": False,
     }
     data = await get_prediction_data(connection, item_id)
-    assert dict(data) == {"is_verified": True, "images_qty": 5}
+    assert dict(data) == {"is_verified": True, "images_qty": 5, "is_closed": False}
 
 
+@pytest.mark.integration
 async def test_missing_seller(connection):
     with pytest.raises(asyncpg.ForeignKeyViolationError):
         await create_item(connection, 1, "Стол", "", 2, 0)

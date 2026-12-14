@@ -19,8 +19,9 @@ def clients(monkeypatch, producer):
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+@pytest.mark.integration
 async def test_shutdown_during_prediction(
-    monkeypatch, pool, task_id, clients, connection, sig
+    monkeypatch, pool, task_id, clients, connection, sig, cache
 ):
     consumer, producer = clients
     handlers = {}
@@ -36,14 +37,13 @@ async def test_shutdown_during_prediction(
     partition = TopicPartition(msg.topic, msg.partition)
     consumer.getmany.side_effect = [{partition: [msg]}]
 
-    async def predict(connection, item_id):
+    async def predict(self, item_id, connection):
         handlers[sig](sig, None)
         await asyncio.sleep(0)
         return True
 
-    service = worker.get_moderation_service()
-    monkeypatch.setattr(service, "simple_predict", predict)
-    monkeypatch.setattr(worker, "get_moderation_service", lambda: service)
+    monkeypatch.setattr(worker.ModerationService, "simple_predict", predict)
+    monkeypatch.setattr(worker, "PredictionCache", lambda redis: cache)
 
     order = Mock()
     order.attach_mock(consumer.commit, "commit")
@@ -65,7 +65,7 @@ async def test_shutdown_during_prediction(
     ]
 
 
-async def test_shutdown_while_waiting(pool, clients):
+async def test_shutdown_while_waiting(clients):
     consumer, producer = clients
     stop = asyncio.Event()
 
@@ -74,7 +74,7 @@ async def test_shutdown_while_waiting(pool, clients):
         return {TopicPartition("moderation.requests", 0): [object()]}
 
     consumer.getmany.side_effect = poll
-    await worker.consume(pool, worker.get_moderation_service(), stop)
+    await worker.consume(Mock(), Mock(), stop)
 
     consumer.commit.assert_not_awaited()
     consumer.stop.assert_awaited_once()
