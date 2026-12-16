@@ -1,12 +1,12 @@
 import asyncpg
 import pytest
 
-from repositories.items import create_item, get_prediction_data
+from repositories.items import create_item
 from repositories.users import create_user
 
 
 @pytest.mark.integration
-async def test_create_user_and_item(connection):
+async def test_create_user_and_item(connection, storage):
     seller_id = await create_user(connection, "Иван", "Петров", True, 2)
     user = await connection.fetchrow("SELECT * FROM users WHERE id = $1", seller_id)
     assert dict(user) == {
@@ -28,7 +28,7 @@ async def test_create_user_and_item(connection):
         "images_qty": 5,
         "is_closed": False,
     }
-    data = await get_prediction_data(connection, item_id)
+    data = await storage.get_prediction_data(connection, item_id)
     assert dict(data) == {"is_verified": True, "images_qty": 5, "is_closed": False}
 
 
@@ -36,3 +36,28 @@ async def test_create_user_and_item(connection):
 async def test_missing_seller(connection):
     with pytest.raises(asyncpg.ForeignKeyViolationError):
         await create_item(connection, 1, "Стол", "", 2, 0)
+
+
+@pytest.mark.integration
+async def test_task_status_is_final(storage, item_id, task_id):
+    async with storage.transaction() as conn:
+        pending = await storage.get_result(conn, task_id)
+        assert pending.status == "pending"
+        assert await storage.complete_task(conn, task_id, item_id, False)
+        assert not await storage.fail_task(conn, task_id, item_id, "timeout")
+        assert not await storage.complete_task(conn, task_id, item_id, True)
+
+    async with storage.transaction() as conn:
+        result = await storage.get_result(conn, task_id)
+        assert result.status == "completed"
+        assert result.is_violation is False
+        assert result.error_message is None
+
+
+@pytest.mark.integration
+async def test_close_returns_deleted_task_ids(storage, item_id, task_id):
+    async with storage.transaction() as conn:
+        assert await storage.close_item(conn, item_id) == [task_id]
+        assert await storage.get_result(conn, task_id) is None
+        assert await storage.close_item(conn, item_id) == []
+        assert await storage.close_item(conn, item_id + 1) is None

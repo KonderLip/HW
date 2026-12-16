@@ -88,7 +88,7 @@ async def test_warm_cache_without_db(
     body = {"item_id": item_id}
     assert (await db_client.post("/simple_predict", json=body)).json() is False
     original = (await db_client.get(url)).json()
-    monkeypatch.setattr(repository, "pool", None)
+    monkeypatch.setattr(repository, "storage", None)
     assert (await db_client.post("/simple_predict", json=body)).json() is False
     assert (await db_client.get(url)).json() == original
 

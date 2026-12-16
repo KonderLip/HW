@@ -1,12 +1,10 @@
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
 
 import asyncpg
 
 from cache import PredictionCache
-from repositories.items import get_prediction_data
+from postgres import PostgresModerationStorage
 from schemas import ModerationResult
-from settings import REQUESTS_TOPIC
 
 
 class ItemNotFoundError(Exception):
@@ -18,8 +16,8 @@ class ItemClosedError(ItemNotFoundError):
 
 
 class ModerationRepository:
-    def __init__(self, pool: asyncpg.Pool, cache: PredictionCache):
-        self.pool = pool
+    def __init__(self, storage: PostgresModerationStorage, cache: PredictionCache):
+        self.storage = storage
         self.cache = cache
 
     async def get_prediction(
@@ -32,11 +30,8 @@ class ModerationRepository:
         if cached is not None:
             return cached
 
-        # Воркер передаёт соединение своей транзакции. При попадании в кэш
-        # HTTP-запрос вообще не занимает соединение из пула.
-        source = self.pool.acquire() if connection is None else nullcontext(connection)
-        async with source as conn, conn.transaction():
-            item = await get_prediction_data(conn, item_id)
+        async with self.storage.transaction(connection) as conn:
+            item = await self.storage.get_prediction_data(conn, item_id)
             if item is None:
                 raise ItemNotFoundError(f"Item {item_id} not found")
             if item["is_closed"]:
@@ -51,21 +46,12 @@ class ModerationRepository:
         if cached is not None:
             return cached
 
-        # FOR SHARE удерживает строку до записи в кэш. Иначе параллельный
-        # UPDATE или DELETE может инвалидировать ключ раньше этой записи.
-        async with self.pool.acquire() as conn, conn.transaction():
-            row = await conn.fetchrow(
-                """
-                SELECT id AS task_id, status, is_violation, error_message
-                FROM moderation_results WHERE id = $1 FOR SHARE
-                """,
-                task_id,
-            )
-            if row is None:
-                return None
-
-            result = ModerationResult(**row)
-            await self.cache.set_result(result)
+        # Сохраняем результат до снятия блокировки строки, чтобы параллельное
+        # изменение статуса не сбросило кэш раньше нашей записи.
+        async with self.storage.transaction() as conn:
+            result = await self.storage.get_result(conn, task_id)
+            if result is not None:
+                await self.cache.set_result(result)
             return result
 
     async def complete_task(
@@ -75,57 +61,22 @@ class ModerationRepository:
         item_id: int,
         is_violation: bool,
     ) -> bool:
-        updated = await connection.fetchval(
-            """
-            UPDATE moderation_results
-            SET status = 'completed', is_violation = $3, processed_at = now()
-            WHERE id = $1 AND item_id = $2 AND status = 'pending'
-            RETURNING id
-            """,
-            task_id,
-            item_id,
-            is_violation,
+        updated = await self.storage.complete_task(
+            connection, task_id, item_id, is_violation
         )
-        if updated is not None:
+        if updated:
             await self.cache.delete_result(task_id)
-        return updated is not None
+        return updated
 
     async def fail_task(
         self, connection: asyncpg.Connection, task_id: int, item_id: int, error: str
     ) -> None:
-        updated = await connection.fetchval(
-            """
-            UPDATE moderation_results
-            SET status = 'failed', error_message = $3, processed_at = now()
-            WHERE id = $1 AND (item_id = $2 OR item_id IS NULL) AND status = 'pending'
-            RETURNING id
-            """,
-            task_id,
-            item_id,
-            error,
-        )
-        if updated is not None:
+        if await self.storage.fail_task(connection, task_id, item_id, error):
             await self.cache.delete_result(task_id)
 
     async def close_item(self, item_id: int) -> None:
-        async with self.pool.acquire() as conn, conn.transaction():
-            found = await conn.fetchval(
-                "UPDATE items SET is_closed = TRUE WHERE id = $1 RETURNING id",
-                item_id,
-            )
-            if found is None:
+        async with self.storage.transaction() as conn:
+            task_ids = await self.storage.close_item(conn, item_id)
+            if task_ids is None:
                 raise ItemNotFoundError(f"Item {item_id} not found")
-
-            rows = await conn.fetch(
-                "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id",
-                item_id,
-            )
-            await conn.execute(
-                """
-                DELETE FROM outbox
-                WHERE topic = $1 AND key = $2 AND published_at IS NULL
-                """,
-                REQUESTS_TOPIC,
-                str(item_id),
-            )
-            await self.cache.delete_item(item_id, [row["id"] for row in rows])
+            await self.cache.delete_item(item_id, task_ids)

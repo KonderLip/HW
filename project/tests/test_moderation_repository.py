@@ -1,28 +1,25 @@
-from unittest.mock import AsyncMock, MagicMock, Mock
+from contextlib import nullcontext
+from unittest.mock import AsyncMock, Mock, create_autospec, sentinel
 
 import pytest
 
 from cache import PredictionCache
-from repositories.moderation import ModerationRepository
+from postgres import PostgresModerationStorage
+from repositories.moderation import ItemNotFoundError
 from schemas import ModerationResult
 from services.moderation import model_delay
 
 
 @pytest.fixture
-def connection():
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock()
-    conn.fetchval = AsyncMock()
-    conn.fetch = AsyncMock()
-    conn.execute = AsyncMock()
-    return conn
+def storage():
+    postgres = create_autospec(PostgresModerationStorage, instance=True)
+    postgres.transaction.return_value = nullcontext(sentinel.connection)
+    return postgres
 
 
 @pytest.fixture
-def repository(connection):
-    pool = MagicMock()
-    pool.acquire.return_value.__aenter__.return_value = connection
-    return ModerationRepository(pool, AsyncMock(spec=PredictionCache))
+def cache():
+    return create_autospec(PredictionCache, instance=True)
 
 
 @pytest.fixture
@@ -32,48 +29,51 @@ def result():
     )
 
 
-async def test_result_hit(repository, result):
-    repository.cache.get_result.return_value = result
+async def test_result_hit(repository, storage, cache, result):
+    cache.get_result.return_value = result
 
     assert await repository.get_result(7) == result
-    repository.cache.get_result.assert_awaited_once_with(7)
-    repository.pool.acquire.assert_not_called()
-    repository.cache.set_result.assert_not_awaited()
+    cache.get_result.assert_awaited_once_with(7)
+    storage.transaction.assert_not_called()
+    storage.get_result.assert_not_awaited()
+    cache.set_result.assert_not_awaited()
 
 
-async def test_result_miss(repository, connection, result):
-    repository.cache.get_result.return_value = None
-    connection.fetchrow.return_value = result.model_dump()
+async def test_result_miss(repository, storage, cache, result):
+    cache.get_result.return_value = None
+    storage.get_result.return_value = result
 
     assert await repository.get_result(7) == result
-    repository.cache.get_result.assert_awaited_once_with(7)
-    assert connection.fetchrow.await_args.args[1:] == (7,)
-    repository.cache.set_result.assert_awaited_once_with(result)
+    cache.get_result.assert_awaited_once_with(7)
+    storage.get_result.assert_awaited_once_with(sentinel.connection, 7)
+    cache.set_result.assert_awaited_once_with(result)
 
 
-async def test_missing_result_is_not_cached(repository, connection):
-    repository.cache.get_result.return_value = None
-    connection.fetchrow.return_value = None
+async def test_missing_result_is_not_cached(repository, storage, cache):
+    cache.get_result.return_value = None
+    storage.get_result.return_value = None
 
     assert await repository.get_result(7) is None
-    repository.cache.set_result.assert_not_awaited()
+    storage.get_result.assert_awaited_once_with(sentinel.connection, 7)
+    cache.set_result.assert_not_awaited()
 
 
 @pytest.mark.parametrize("approved", [False, True])
-async def test_prediction_hit(repository, approved):
-    repository.cache.get_prediction.return_value = approved
+async def test_prediction_hit(repository, storage, cache, approved):
+    cache.get_prediction.return_value = approved
     predict = AsyncMock()
 
     assert await repository.get_prediction(11, predict) is approved
-    repository.cache.get_prediction.assert_awaited_once_with(11)
-    repository.pool.acquire.assert_not_called()
+    cache.get_prediction.assert_awaited_once_with(11)
+    storage.transaction.assert_not_called()
+    storage.get_prediction_data.assert_not_awaited()
     predict.assert_not_awaited()
-    repository.cache.set_prediction.assert_not_awaited()
+    cache.set_prediction.assert_not_awaited()
 
 
-async def test_prediction_miss(repository, connection):
-    repository.cache.get_prediction.return_value = None
-    connection.fetchrow.return_value = {
+async def test_prediction_miss(repository, storage, cache):
+    cache.get_prediction.return_value = None
+    storage.get_prediction_data.return_value = {
         "is_verified": False,
         "images_qty": 0,
         "is_closed": False,
@@ -81,28 +81,51 @@ async def test_prediction_miss(repository, connection):
     predict = AsyncMock(return_value=False)
 
     assert await repository.get_prediction(11, predict) is False
-    repository.cache.get_prediction.assert_awaited_once_with(11)
-    assert connection.fetchrow.await_args.args[1:] == (11,)
+    cache.get_prediction.assert_awaited_once_with(11)
+    storage.get_prediction_data.assert_awaited_once_with(sentinel.connection, 11)
     predict.assert_awaited_once_with(False, 0)
-    repository.cache.set_prediction.assert_awaited_once_with(11, False)
+    cache.set_prediction.assert_awaited_once_with(11, False)
 
 
-@pytest.mark.parametrize("success", [True, False])
-async def test_status_change_invalidates_task(repository, connection, success):
-    connection.fetchval.return_value = 7
-    if success:
-        await repository.complete_task(connection, 7, 11, False)
+@pytest.mark.parametrize("updated", [True, False])
+async def test_complete_task(repository, storage, cache, updated):
+    storage.complete_task.return_value = updated
+
+    assert await repository.complete_task(sentinel.connection, 7, 11, False) is updated
+    storage.complete_task.assert_awaited_once_with(sentinel.connection, 7, 11, False)
+    if updated:
+        cache.delete_result.assert_awaited_once_with(7)
     else:
-        await repository.fail_task(connection, 7, 11, "timeout")
-
-    repository.cache.delete_result.assert_awaited_once_with(7)
+        cache.delete_result.assert_not_awaited()
 
 
-async def test_close_invalidates_all_results(repository, connection):
-    connection.fetchval.return_value = 11
-    connection.fetch.return_value = [{"id": 7}, {"id": 9}]
+@pytest.mark.parametrize("updated", [True, False])
+async def test_fail_task(repository, storage, cache, updated):
+    storage.fail_task.return_value = updated
+
+    await repository.fail_task(sentinel.connection, 7, 11, "timeout")
+    storage.fail_task.assert_awaited_once_with(sentinel.connection, 7, 11, "timeout")
+    if updated:
+        cache.delete_result.assert_awaited_once_with(7)
+    else:
+        cache.delete_result.assert_not_awaited()
+
+
+@pytest.mark.parametrize("task_ids", [[], [7, 9]])
+async def test_close_invalidates_all_results(repository, storage, cache, task_ids):
+    storage.close_item.return_value = task_ids
+
     await repository.close_item(11)
-    repository.cache.delete_item.assert_awaited_once_with(11, [7, 9])
+    storage.close_item.assert_awaited_once_with(sentinel.connection, 11)
+    cache.delete_item.assert_awaited_once_with(11, task_ids)
+
+
+async def test_missing_item_on_close(repository, storage, cache):
+    storage.close_item.return_value = None
+
+    with pytest.raises(ItemNotFoundError):
+        await repository.close_item(11)
+    cache.delete_item.assert_not_awaited()
 
 
 async def test_model_delay(monkeypatch):

@@ -16,6 +16,7 @@ from redis.exceptions import RedisError
 from cache import PredictionCache, create_redis
 from database import create_pool
 from jobs.kafka import kafka_producer
+from postgres import PostgresModerationStorage
 from repositories import outbox, tasks
 from repositories.moderation import (
     ItemClosedError,
@@ -205,7 +206,9 @@ async def main():
     signal.signal(signal.SIGINT, request_shutdown)
 
     async with create_pool() as pool, create_redis() as redis:
-        repository = ModerationRepository(pool, PredictionCache(redis))
+        repository = ModerationRepository(
+            PostgresModerationStorage(pool), PredictionCache(redis)
+        )
         service = ModerationService(repository)
         while not stop.is_set():
             try:

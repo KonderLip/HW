@@ -10,6 +10,7 @@ import settings
 from cache import PredictionCache, create_redis
 from database import DATABASE_URL
 from main import app
+from postgres import PostgresModerationStorage
 from repositories.items import create_item
 from repositories.moderation import ModerationRepository
 from repositories.users import create_user
@@ -41,8 +42,13 @@ async def cache():
 
 
 @pytest.fixture
-def repository(pool, cache):
-    return ModerationRepository(pool, cache)
+def storage(pool):
+    return PostgresModerationStorage(pool)
+
+
+@pytest.fixture
+def repository(storage, cache):
+    return ModerationRepository(storage, cache)
 
 
 @pytest.fixture

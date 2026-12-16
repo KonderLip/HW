@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 
 from cache import PredictionCache, create_redis
 from database import create_pool
+from postgres import PostgresModerationStorage
 from repositories.moderation import ModerationRepository
 from routers.moderation import router
 
@@ -15,7 +16,9 @@ from routers.moderation import router
 async def lifespan(app: FastAPI):
     async with create_pool() as pool, create_redis() as redis:
         app.state.pool = pool
-        app.state.repository = ModerationRepository(pool, PredictionCache(redis))
+        app.state.repository = ModerationRepository(
+            PostgresModerationStorage(pool), PredictionCache(redis)
+        )
         yield
 
 
