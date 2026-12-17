@@ -37,7 +37,7 @@ async def test_shutdown_during_prediction(
     partition = TopicPartition(msg.topic, msg.partition)
     consumer.getmany.side_effect = [{partition: [msg]}]
 
-    async def predict(self, item_id, connection):
+    async def predict(self, item_id):
         handlers[sig](sig, None)
         await asyncio.sleep(0)
         return True

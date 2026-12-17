@@ -9,7 +9,9 @@ from aiokafka import TopicPartition
 from aiokafka.errors import KafkaConnectionError
 from redis.exceptions import RedisError
 
+import settings
 from jobs import moderation_worker as worker
+from services import moderation
 from services.moderation import ModerationService
 
 
@@ -54,12 +56,18 @@ def process(pool, service, consumer, producer, msg):
 
 @pytest.mark.integration
 async def test_duplicate(
-    repository, process, service, consumer, producer, connection, task_id
+    repository, process, service, consumer, producer, connection, task_id, sample
 ):
+    completed = sample("moderation_messages_total", status="completed")
+    duplicates = sample("moderation_messages_total", status="duplicate")
+    observations = sample("moderation_task_e2e_seconds_count")
     assert (await repository.get_result(task_id)).status == "pending"
     await process()
     await process()
 
+    assert sample("moderation_messages_total", status="completed") - completed == 1
+    assert sample("moderation_messages_total", status="duplicate") - duplicates == 1
+    assert sample("moderation_task_e2e_seconds_count") - observations == 1
     service.predict.assert_called_once()
     producer.send_and_wait.assert_not_awaited()
     assert await connection.fetchval("SELECT count(*) FROM processed_events") == 1
@@ -92,8 +100,9 @@ async def test_retry_after_commit_error(process, service, consumer):
 
 @pytest.mark.integration
 async def test_temporary_then_success(
-    repository, process, service, sleep, producer, connection, task_id
+    repository, process, service, sleep, producer, connection, task_id, sample
 ):
+    before = sample("moderation_retries_total")
     service.predict.side_effect = [
         worker.TemporaryModerationError("busy"),
         TimeoutError("timeout"),
@@ -101,6 +110,7 @@ async def test_temporary_then_success(
     ]
     await process()
 
+    assert sample("moderation_retries_total") - before == 2
     assert service.predict.call_count == 3
     assert sleep.await_count == 2
     producer.send_and_wait.assert_not_awaited()
@@ -138,11 +148,18 @@ async def test_dlq(
     task_id,
     errors,
     attempts,
+    sample,
 ):
+    dlq = sample("moderation_dlq_total")
+    retries = sample("moderation_retries_total")
+    failures = sample("moderation_messages_total", status="failed")
     assert (await repository.get_result(task_id)).status == "pending"
     service.predict.side_effect = errors
     await process()
 
+    assert sample("moderation_retries_total") - retries == attempts - 1
+    assert sample("moderation_dlq_total") - dlq == 1
+    assert sample("moderation_messages_total", status="failed") - failures == 1
     assert service.predict.call_count == attempts
     assert sleep.await_count == attempts - 1
     producer.send_and_wait.assert_awaited_once()
@@ -260,21 +277,51 @@ async def test_worker_reuses_prediction(db_client, process, service, item_id, ta
 
 
 @pytest.mark.integration
-async def test_invalidation_error_keeps_offset(
-    process, cache, connection, consumer, producer, task_id, monkeypatch
+async def test_worker_without_redis(
+    process, cache, connection, consumer, task_id, monkeypatch
 ):
     with monkeypatch.context() as patch:
         patch.setattr(
-            cache, "delete_result", AsyncMock(side_effect=RedisError("offline"))
+            cache.redis, "delete", AsyncMock(side_effect=RedisError("offline"))
         )
-        with pytest.raises(RedisError):
-            await process()
-
-    consumer.commit.assert_not_awaited()
-    producer.send_and_wait.assert_not_awaited()
-    assert await connection.fetchval("SELECT count(*) FROM processed_events") == 0
+        await process()
     query = "SELECT status FROM moderation_results WHERE id = $1"
-    assert await connection.fetchval(query, task_id) == "pending"
-    await process()
     assert await connection.fetchval(query, task_id) == "completed"
     consumer.commit.assert_awaited_once()
+
+
+@pytest.mark.integration
+async def test_worker_releases_connection_during_model(
+    process, service, pool, producer
+):
+    used = pool.get_size() - pool.get_idle_size()
+
+    async def predict(verified, images):
+        assert pool.get_size() - pool.get_idle_size() == used
+        return True
+
+    service.predict.side_effect = predict
+    await process()
+    service.predict.assert_awaited_once()
+    producer.send_and_wait.assert_not_awaited()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("result", ["timeout", "error"])
+async def test_worker_retries_model_errors(
+    process, producer, sample, monkeypatch, result
+):
+    if result == "timeout":
+        monkeypatch.setattr(moderation, "model_delay", asyncio.Event().wait)
+        monkeypatch.setattr(settings, "MODEL_TIMEOUT_S", 0.01)
+    else:
+        monkeypatch.setattr(settings, "MODEL_FAILURE_RATE", 1)
+    monkeypatch.setattr(worker, "backoff_delay", lambda attempt: 0)
+    failures = sample("model_predictions_total", result=result)
+    retries = sample("moderation_retries_total")
+    await process()
+    assert sample("model_predictions_total", result=result) - failures == 3
+    assert sample("moderation_retries_total") - retries == 2
+    assert (
+        json.loads(producer.send_and_wait.await_args.kwargs["value"])["attempts"] == 3
+    )

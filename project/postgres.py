@@ -1,8 +1,9 @@
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 
 import asyncpg
 
+from database import acquire
 from schemas import ModerationResult
 from settings import REQUESTS_TOPIC
 
@@ -12,26 +13,25 @@ class PostgresModerationStorage:
         self.pool = pool
 
     @asynccontextmanager
-    async def transaction(
-        self, connection: asyncpg.Connection | None = None
-    ) -> AsyncIterator[asyncpg.Connection]:
-        # Воркер передаёт соединение, на котором уже зарегистрировал событие.
-        source = self.pool.acquire() if connection is None else nullcontext(connection)
-        async with source as conn, conn.transaction():
+    async def transaction(self) -> AsyncIterator[asyncpg.Connection]:
+        async with acquire(self.pool) as conn, conn.transaction():
             yield conn
 
-    async def get_prediction_data(
-        self, connection: asyncpg.Connection, item_id: int
-    ) -> asyncpg.Record | None:
-        return await connection.fetchrow(
-            """
-            SELECT u.is_verified, i.images_qty, i.is_closed
-            FROM items i
-            JOIN users u ON u.id = i.seller_id
-            WHERE i.id = $1
-            FOR SHARE OF i
-            """,
-            item_id,
+    async def get_prediction_data(self, item_id: int) -> asyncpg.Record | None:
+        async with acquire(self.pool) as conn:
+            return await conn.fetchrow(
+                """
+                SELECT u.is_verified, i.images_qty, i.is_closed
+                FROM items i
+                JOIN users u ON u.id = i.seller_id
+                WHERE i.id = $1
+                """,
+                item_id,
+            )
+
+    async def is_open(self, connection: asyncpg.Connection, item_id: int) -> bool:
+        return await connection.fetchval(
+            "SELECT NOT is_closed FROM items WHERE id = $1 FOR SHARE", item_id
         )
 
     async def get_result(

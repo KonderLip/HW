@@ -4,6 +4,7 @@ from typing import Annotated
 import asyncpg
 from fastapi import Depends, Request
 
+from database import acquire
 from repositories.moderation import ModerationRepository
 from services.moderation import ModerationService
 
@@ -19,5 +20,5 @@ def get_moderation_service(
 
 
 async def get_connection(request: Request) -> AsyncIterator[asyncpg.Connection]:
-    async with request.app.state.pool.acquire() as connection:
+    async with acquire(request.app.state.pool) as connection:
         yield connection

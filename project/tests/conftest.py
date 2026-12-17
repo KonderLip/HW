@@ -5,6 +5,7 @@ from uuid import uuid4
 import asyncpg
 import pytest
 from httpx import ASGITransport, AsyncClient
+from prometheus_client import REGISTRY
 
 import settings
 from cache import PredictionCache, create_redis
@@ -27,6 +28,8 @@ def logs_dir(monkeypatch, tmp_path):
 @pytest.fixture(autouse=True)
 def no_delay(monkeypatch):
     monkeypatch.setattr(moderation, "model_delay", AsyncMock())
+    monkeypatch.setattr(settings, "MODEL_FAILURE_RATE", 0)
+    monkeypatch.setattr(settings, "MODEL_TIMEOUT_S", 3)
 
 
 @pytest.fixture
@@ -86,6 +89,7 @@ async def client(monkeypatch):
 
 @pytest.fixture
 async def db_client(client, pool, repository, monkeypatch):
+    monkeypatch.setattr(app.state, "redis", repository.cache.redis, raising=False)
     app.state.repository = repository
     monkeypatch.setattr(app.state, "pool", pool, raising=False)
     return client
@@ -132,3 +136,11 @@ async def task_id(connection, item_id):
 @pytest.fixture
 def producer():
     return AsyncMock()
+
+
+@pytest.fixture
+def sample():
+    def read(name: str, **labels) -> float:
+        return REGISTRY.get_sample_value(name, labels) or 0
+
+    return read

@@ -6,16 +6,18 @@ import random
 import signal
 from base64 import b64encode
 from datetime import UTC, datetime
+from weakref import WeakValueDictionary
 
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
 from aiokafka.errors import KafkaError
+from prometheus_client import start_http_server
 from pydantic import ValidationError
-from redis.exceptions import RedisError
 
 from cache import PredictionCache, create_redis
-from database import create_pool
+from database import acquire, create_pool
 from jobs.kafka import kafka_producer
+from observability.metrics import DLQ, E2E, MESSAGES, RETRIES
 from postgres import PostgresModerationStorage
 from repositories import outbox, tasks
 from repositories.moderation import (
@@ -24,14 +26,15 @@ from repositories.moderation import (
     ModerationRepository,
 )
 from schemas import ModerationEvent
-from services.moderation import ModerationService
-from settings import DLQ_TOPIC, KAFKA_BOOTSTRAP, REQUESTS_TOPIC
+from services.moderation import ModelError, ModerationService
+from settings import DLQ_TOPIC, KAFKA_BOOTSTRAP, REQUESTS_TOPIC, WORKER_METRICS_PORT
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 BASE_DELAY = 0.5
 MAX_DELAY = 10.0
 JITTER = 0.25
+_event_locks = WeakValueDictionary()
 
 
 class TemporaryModerationError(Exception):
@@ -46,37 +49,58 @@ def backoff_delay(attempt: int) -> float:
     return min(BASE_DELAY * 2**attempt, MAX_DELAY) + random.uniform(0, JITTER)
 
 
+def record_result(status: str, event: ModerationEvent | None = None) -> None:
+    MESSAGES.labels(status).inc()
+    if event is not None:
+        E2E.observe(max(0, (datetime.now(UTC) - event.created_at).total_seconds()))
+
+
 async def handle_event(
     pool: asyncpg.Pool, event: ModerationEvent, service: ModerationService
 ) -> None:
-    try:
-        async with pool.acquire() as connection, connection.transaction():
-            if not await tasks.register_event(connection, event.event_id):
-                logger.info("Пропускаем дубль события %s", event.event_id)
-                return
+    # Сообщения одной партиции идут последовательно. Локальная блокировка
+    # также исключает параллельный расчёт одного события в этом процессе.
+    async with _event_locks.setdefault(event.event_id, asyncio.Lock()):
+        try:
+            async with acquire(pool) as conn:
+                if await tasks.was_processed(conn, event.event_id):
+                    logger.info("Пропускаем дубль события %s", event.event_id)
+                    record_result("duplicate")
+                    return
 
             try:
-                approved = await service.simple_predict(event.item_id, connection)
+                approved = await service.simple_predict(event.item_id)
             except ItemClosedError:
                 logger.info("Объявление %s уже закрыто", event.item_id)
                 return
 
-            updated = await service.repository.complete_task(
-                connection, event.task_id, event.item_id, is_violation=not approved
-            )
-            if not updated:
-                raise PermanentModerationError("Нет ожидающей задачи для объявления")
-    except ItemNotFoundError as exc:
-        raise PermanentModerationError(str(exc)) from exc
-    except (
-        OSError,  # Включает TimeoutError и ошибки соединения.
-        asyncpg.PostgresConnectionError,
-        asyncpg.OperatorInterventionError,
-        asyncpg.TooManyConnectionsError,
-        asyncpg.TransactionRollbackError,
-        asyncpg.InterfaceError,
-    ) as exc:
-        raise TemporaryModerationError(str(exc) or type(exc).__name__) from exc
+            # При ребалансировке другой воркер мог успеть записать результат.
+            # Окончательная проверка и обновление происходят в одной транзакции.
+            async with acquire(pool) as conn, conn.transaction():
+                if not await tasks.register_event(conn, event.event_id):
+                    logger.info("Пропускаем дубль события %s", event.event_id)
+                    record_result("duplicate")
+                    return
+                updated = await service.repository.complete_task(
+                    conn, event.task_id, event.item_id, is_violation=not approved
+                )
+                if not updated:
+                    raise PermanentModerationError(
+                        "Нет ожидающей задачи для объявления"
+                    )
+            record_result("completed", event)
+        except ItemNotFoundError as exc:
+            raise PermanentModerationError(str(exc)) from exc
+        except (
+            ModelError,
+            OSError,
+            asyncpg.PostgresConnectionError,
+            asyncpg.OperatorInterventionError,
+            asyncpg.TooManyConnectionsError,
+            asyncpg.TransactionRollbackError,
+            asyncpg.InterfaceError,
+        ) as exc:
+            raise TemporaryModerationError(str(exc) or type(exc).__name__) from exc
 
 
 async def handle_with_retry(
@@ -92,10 +116,8 @@ async def handle_with_retry(
             if attempt == MAX_ATTEMPTS - 1:
                 return exc, MAX_ATTEMPTS
             logger.warning("Задача %s, попытка %s: %s", event.task_id, attempt + 1, exc)
+            RETRIES.inc()
             await asyncio.sleep(backoff_delay(attempt))
-        except RedisError:
-            # Не подтверждаем сообщение, если не удалось сбросить старый статус.
-            raise
         except Exception as exc:
             logger.exception("Непредвиденная ошибка задачи %s", event.task_id)
             return exc, attempt + 1
@@ -130,6 +152,7 @@ async def send_to_dlq(
     await producer.send_and_wait(
         DLQ_TOPIC, key=msg.key, value=json.dumps(payload).encode()
     )
+    DLQ.inc()
 
 
 async def process_message(
@@ -155,14 +178,20 @@ async def process_message(
         error, attempts = failure
         if event is None:
             await send_to_dlq(producer, msg, error, attempts)
+            record_result("failed")
         else:
-            async with pool.acquire() as connection, connection.transaction():
-                if await tasks.register_event(connection, event.event_id):
+            async with acquire(pool) as connection, connection.transaction():
+                registered = await tasks.register_event(connection, event.event_id)
+                if registered:
                     reason = str(error) or type(error).__name__
-                    await service.repository.fail_task(
+                    updated = await service.repository.fail_task(
                         connection, event.task_id, event.item_id, reason
                     )
                     await send_to_dlq(producer, msg, error, attempts)
+            if registered:
+                record_result("failed", event if updated else None)
+            else:
+                record_result("duplicate")
 
     # Подтверждаем только это сообщение и только после выхода из транзакции.
     partition = TopicPartition(msg.topic, msg.partition)
@@ -215,7 +244,6 @@ async def main():
                 await consume(pool, service, stop)
             except (
                 KafkaError,
-                RedisError,
                 asyncpg.PostgresError,
                 asyncpg.InterfaceError,
                 OSError,
@@ -229,4 +257,5 @@ async def main():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    start_http_server(WORKER_METRICS_PORT)
     asyncio.run(main())

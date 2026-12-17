@@ -5,6 +5,7 @@ from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
+from observability.metrics import CACHE_REQUESTS
 from schemas import ModerationResult
 from settings import REDIS_URL
 
@@ -23,8 +24,8 @@ def create_redis() -> Redis:
     return Redis.from_url(
         REDIS_URL,
         decode_responses=True,
-        socket_connect_timeout=0.5,
-        socket_timeout=1,
+        socket_connect_timeout=0.15,
+        socket_timeout=0.15,
         retry=Retry(NoBackoff(), 0),
     )
 
@@ -33,11 +34,19 @@ class PredictionCache:
     def __init__(self, redis: Redis, prefix: str = "moderation"):
         self.redis = redis
         self.prefix = prefix
+        self.pending_deletes: set[str] = set()
 
     async def _get(self, key: str) -> str | None:
         try:
-            return await self.redis.get(key)
+            if self.pending_deletes:
+                await self._delete()
+                if key in self.pending_deletes:
+                    return None
+            value = await self.redis.get(key)
+            CACHE_REQUESTS.labels("hit" if value is not None else "miss").inc()
+            return value
         except RedisError as exc:
+            CACHE_REQUESTS.labels("error").inc()
             logger.warning("Ошибка чтения Redis: %s", exc)
             return None
 
@@ -45,6 +54,7 @@ class PredictionCache:
         try:
             await self.redis.set(key, value, ex=ttl)
         except RedisError as exc:
+            CACHE_REQUESTS.labels("error").inc()
             logger.warning("Ошибка записи Redis: %s", exc)
 
     async def get_prediction(self, item_id: int) -> bool | None:
@@ -72,9 +82,21 @@ class PredictionCache:
             f"{self.prefix}:task:{result.task_id}", result.model_dump_json(), ttl
         )
 
+    async def _delete(self, *keys: str) -> None:
+        # Если Redis был недоступен, повторяем сброс перед следующим чтением.
+        batch = self.pending_deletes.union(keys)
+        try:
+            await self.redis.delete(*batch)
+        except RedisError as exc:
+            CACHE_REQUESTS.labels("error").inc()
+            logger.warning("Ошибка удаления из Redis: %s", exc)
+            self.pending_deletes.update(keys)
+        else:
+            self.pending_deletes.difference_update(batch)
+
     async def delete_result(self, task_id: int) -> None:
-        await self.redis.delete(f"{self.prefix}:task:{task_id}")
+        await self._delete(f"{self.prefix}:task:{task_id}")
 
     async def delete_item(self, item_id: int, task_ids: list[int]) -> None:
         keys = [f"{self.prefix}:task:{task_id}" for task_id in task_ids]
-        await self.redis.delete(f"{self.prefix}:item:{item_id}", *keys)
+        await self._delete(f"{self.prefix}:item:{item_id}", *keys)

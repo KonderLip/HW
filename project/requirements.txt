@@ -1,8 +1,9 @@
-fastapi>=0.115,<1
+fastapi[standard]>=0.115,<1
 pydantic>=2,<3
 uvicorn
 asyncpg>=0.29
 redis>=5.0.1,<9
+prometheus-client>=0.20,<1
 aiokafka>=0.12,<1
 psycopg2-binary>=2.9.11
 # Зависимости yandex-pgmigrate. Установка CLI описана в README.

@@ -69,3 +69,11 @@ async def find_event(pool: asyncpg.Pool, data) -> ModerationEvent | None:
         return ModerationEvent.model_validate_json(payload)
     except ValidationError:
         return None
+
+
+async def backlog(connection: asyncpg.Connection) -> asyncpg.Record:
+    return await connection.fetchrow("""
+        SELECT count(*) AS size,
+               COALESCE(extract(epoch FROM now() - min(created_at)), 0)::float AS age
+        FROM outbox WHERE published_at IS NULL
+        """)

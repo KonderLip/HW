@@ -24,22 +24,26 @@ class ModerationRepository:
         self,
         item_id: int,
         predict: Callable[[bool, int], Awaitable[bool]],
-        connection: asyncpg.Connection | None = None,
     ) -> bool:
         cached = await self.cache.get_prediction(item_id)
         if cached is not None:
             return cached
 
-        async with self.storage.transaction(connection) as conn:
-            item = await self.storage.get_prediction_data(conn, item_id)
-            if item is None:
-                raise ItemNotFoundError(f"Item {item_id} not found")
-            if item["is_closed"]:
-                raise ItemClosedError(f"Item {item_id} is closed")
+        item = await self.storage.get_prediction_data(item_id)
+        if item is None:
+            raise ItemNotFoundError(f"Item {item_id} not found")
+        if item["is_closed"]:
+            raise ItemClosedError(f"Item {item_id} is closed")
 
-            approved = await predict(item["is_verified"], item["images_qty"])
+        approved = await predict(item["is_verified"], item["images_qty"])
+
+        # Во время предсказания соединение свободно. Если /close успел
+        # завершиться, результат не должен снова появиться в Redis.
+        async with self.storage.transaction() as conn:
+            if not await self.storage.is_open(conn, item_id):
+                raise ItemClosedError(f"Item {item_id} is closed")
             await self.cache.set_prediction(item_id, approved)
-            return approved
+        return approved
 
     async def get_result(self, task_id: int) -> ModerationResult | None:
         cached = await self.cache.get_result(task_id)
@@ -70,9 +74,11 @@ class ModerationRepository:
 
     async def fail_task(
         self, connection: asyncpg.Connection, task_id: int, item_id: int, error: str
-    ) -> None:
-        if await self.storage.fail_task(connection, task_id, item_id, error):
+    ) -> bool:
+        updated = await self.storage.fail_task(connection, task_id, item_id, error)
+        if updated:
             await self.cache.delete_result(task_id)
+        return updated
 
     async def close_item(self, item_id: int) -> None:
         async with self.storage.transaction() as conn:

@@ -3,7 +3,7 @@ import json
 import pytest
 from aiokafka.errors import KafkaConnectionError
 
-from jobs.outbox_relay import publish_batch
+from jobs.outbox_relay import publish_batch, update_metrics
 from repositories.outbox import get_unpublished
 from services.tasks import enqueue
 
@@ -52,3 +52,14 @@ async def test_second_relay_skips_locked_row(
         )
 
     assert await publish_batch(pool, producer) == 1
+
+
+@pytest.mark.integration
+async def test_backlog(pool, task_id, producer, sample):
+    await update_metrics(pool)
+    size = sample("outbox_unpublished")
+    age = sample("outbox_oldest_unpublished_age_seconds")
+    await publish_batch(pool, producer)
+    await update_metrics(pool)
+    assert sample("outbox_unpublished") - size == -1
+    assert sample("outbox_oldest_unpublished_age_seconds") - age < 0

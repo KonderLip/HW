@@ -23,3 +23,9 @@ async def register_event(connection: asyncpg.Connection, event_id: UUID) -> bool
         event_id,
     )
     return inserted is not None
+
+
+async def was_processed(connection: asyncpg.Connection, event_id: UUID) -> bool:
+    return await connection.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)", event_id
+    )

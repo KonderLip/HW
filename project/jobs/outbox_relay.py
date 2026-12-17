@@ -4,9 +4,11 @@ import logging
 import asyncpg
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError
+from prometheus_client import start_http_server
 
-from database import create_pool
+from database import acquire, create_pool
 from jobs.kafka import kafka_producer
+from observability.metrics import OUTBOX_AGE, OUTBOX_SIZE
 from repositories import outbox
 
 logger = logging.getLogger(__name__)
@@ -15,7 +17,7 @@ logger = logging.getLogger(__name__)
 async def publish_batch(
     pool: asyncpg.Pool, producer: AIOKafkaProducer, limit: int = 100
 ) -> int:
-    async with pool.acquire() as connection, connection.transaction():
+    async with acquire(pool) as connection, connection.transaction():
         rows = await outbox.get_unpublished(connection, limit)
         for row in rows:
             # asyncpg возвращает JSONB строкой, сериализовать повторно не нужно.
@@ -28,8 +30,28 @@ async def publish_batch(
         return len(rows)
 
 
+async def update_metrics(pool: asyncpg.Pool) -> None:
+    async with acquire(pool) as connection:
+        row = await outbox.backlog(connection)
+    OUTBOX_SIZE.set(row["size"])
+    OUTBOX_AGE.set(max(0, row["age"]))
+
+
+async def monitor(pool: asyncpg.Pool) -> None:
+    # Метрики обновляются и пока producer переподключается к Kafka.
+    while True:
+        try:
+            await update_metrics(pool)
+        except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+            logger.warning("Ошибка чтения outbox: %s", exc)
+            OUTBOX_SIZE.set(float("nan"))
+            OUTBOX_AGE.set(float("nan"))
+        await asyncio.sleep(2)
+
+
 async def main():
-    async with create_pool() as pool:
+    async with create_pool() as pool, asyncio.TaskGroup() as group:
+        group.create_task(monitor(pool))
         while True:
             try:
                 async with kafka_producer() as producer:
@@ -48,6 +70,7 @@ async def main():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    start_http_server(8002)
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

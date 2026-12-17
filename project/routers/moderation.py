@@ -3,7 +3,6 @@ from typing import Annotated
 import asyncpg
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BeforeValidator
-from redis.exceptions import RedisError
 
 from dependencies import get_connection, get_moderation_service, get_repository
 from repositories.moderation import ItemNotFoundError, ModerationRepository
@@ -16,7 +15,7 @@ from schemas import (
     TaskCreated,
 )
 from services.audit import log_prediction
-from services.moderation import ModerationService
+from services.moderation import ModelError, ModerationService
 from services.tasks import enqueue
 
 router = APIRouter()
@@ -51,6 +50,8 @@ async def predict(
             is_verified_seller=request.is_verified_seller,
             images_qty=request.images_qty,
         )
+    except ModelError:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -116,7 +117,5 @@ async def close(request: ItemRequest, repository: Repository) -> ClosedItem:
         await repository.close_item(request.item_id)
     except ItemNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except RedisError as exc:
-        raise HTTPException(status_code=503, detail="Cache unavailable") from exc
 
     return ClosedItem(item_id=request.item_id)

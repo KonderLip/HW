@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, Mock, create_autospec, sentinel
 
 import pytest
 
+import settings
 from cache import PredictionCache
 from postgres import PostgresModerationStorage
 from repositories.moderation import ItemNotFoundError
@@ -82,7 +83,8 @@ async def test_prediction_miss(repository, storage, cache):
 
     assert await repository.get_prediction(11, predict) is False
     cache.get_prediction.assert_awaited_once_with(11)
-    storage.get_prediction_data.assert_awaited_once_with(sentinel.connection, 11)
+    storage.get_prediction_data.assert_awaited_once_with(11)
+    storage.is_open.assert_awaited_once_with(sentinel.connection, 11)
     predict.assert_awaited_once_with(False, 0)
     cache.set_prediction.assert_awaited_once_with(11, False)
 
@@ -129,10 +131,12 @@ async def test_missing_item_on_close(repository, storage, cache):
 
 
 async def test_model_delay(monkeypatch):
+    monkeypatch.setattr(settings, "MODEL_DELAY_MIN_S", 0.5)
+    monkeypatch.setattr(settings, "MODEL_DELAY_MAX_S", 2)
     uniform = Mock(return_value=1.5)
     sleep = AsyncMock()
     monkeypatch.setattr("services.moderation.random.uniform", uniform)
     monkeypatch.setattr("services.moderation.asyncio.sleep", sleep)
     await model_delay()
-    uniform.assert_called_once_with(0.1, 6.0)
+    uniform.assert_called_once_with(0.5, 2)
     sleep.assert_awaited_once_with(1.5)

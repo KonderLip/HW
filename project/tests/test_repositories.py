@@ -28,7 +28,7 @@ async def test_create_user_and_item(connection, storage):
         "images_qty": 5,
         "is_closed": False,
     }
-    data = await storage.get_prediction_data(connection, item_id)
+    data = await storage.get_prediction_data(item_id)
     assert dict(data) == {"is_verified": True, "images_qty": 5, "is_closed": False}
 
 

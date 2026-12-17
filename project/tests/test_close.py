@@ -1,10 +1,10 @@
 import asyncio
 from unittest.mock import AsyncMock
 
-import asyncpg
 import pytest
 from redis.exceptions import ConnectionError
 
+from repositories.moderation import ItemClosedError
 from services.tasks import enqueue
 
 
@@ -82,21 +82,26 @@ async def test_close_validation(db_client, invalid_body):
 
 
 @pytest.mark.integration
-async def test_close_rollback(
-    db_client, item_id, task_id, cache, connection, monkeypatch
+async def test_close_with_redis_down(
+    db_client, item_id, task_id, cache, connection, monkeypatch, sample
 ):
-    monkeypatch.setattr(cache, "delete_item", AsyncMock(side_effect=ConnectionError()))
-    response = await db_client.post("/close", json={"item_id": item_id})
-    assert response.status_code == 503
-    assert not await connection.fetchval(
+    await cache.set_prediction(item_id, True)
+    await db_client.get(f"/moderation_result/{task_id}")
+    before = sample("cache_requests_total", result="error")
+    with monkeypatch.context() as patch:
+        patch.setattr(cache.redis, "delete", AsyncMock(side_effect=ConnectionError()))
+        response = await db_client.post("/close", json={"item_id": item_id})
+    assert response.status_code == 200
+    assert sample("cache_requests_total", result="error") - before == 1
+    assert await connection.fetchval(
         "SELECT is_closed FROM items WHERE id = $1", item_id
     )
-    assert await connection.fetchval("SELECT id FROM moderation_results") == task_id
-    assert await connection.fetchval("SELECT count(*) FROM outbox") == 1
+    assert await cache.get_prediction(item_id) is None
+    assert await cache.get_result(task_id) is None
 
 
 @pytest.mark.integration
-async def test_close_during_prediction(repository, item_id, cache, connection):
+async def test_close_during_prediction(repository, item_id, cache, pool):
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -105,16 +110,15 @@ async def test_close_during_prediction(repository, item_id, cache, connection):
         await release.wait()
         return False
 
+    used = pool.get_size() - pool.get_idle_size()
     async with asyncio.timeout(5):
-        async with asyncio.TaskGroup() as group:
-            group.create_task(repository.get_prediction(item_id, slow_predict))
-            await started.wait()
-            with pytest.raises(asyncpg.LockNotAvailableError):
-                await connection.fetchval(
-                    "SELECT id FROM items WHERE id = $1 FOR UPDATE NOWAIT", item_id
-                )
-            closing = group.create_task(repository.close_item(item_id))
-            await asyncio.sleep(0)
+        task = asyncio.create_task(repository.get_prediction(item_id, slow_predict))
+        await started.wait()
+        try:
+            assert pool.get_size() - pool.get_idle_size() == used
+            await repository.close_item(item_id)
+        finally:
             release.set()
-        assert closing.done()
+        with pytest.raises(ItemClosedError):
+            await task
     assert await cache.get_prediction(item_id) is None
