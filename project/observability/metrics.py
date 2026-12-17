@@ -45,6 +45,8 @@ HTTP_DURATION = Histogram(
 )
 IN_FLIGHT = Gauge("http_in_flight_requests", "Запросы в обработке")
 
+MODEL_IN_FLIGHT = Gauge("model_in_flight", "Одновременные вызовы модели")
+MODEL_REJECTED = Counter("model_rejected_total", "Отказы при ожидании места у модели")
 PREDICTIONS = Counter("model_predictions_total", "Вызовы модели", ["result"])
 MODEL_DURATION = Histogram(
     "model_prediction_duration_seconds", "Время работы модели", buckets=BUCKETS

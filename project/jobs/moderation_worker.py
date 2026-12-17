@@ -18,6 +18,7 @@ from cache import PredictionCache, create_redis
 from database import acquire, create_pool
 from jobs.kafka import kafka_producer
 from observability.metrics import DLQ, E2E, MESSAGES, RETRIES
+from observability.tracing import bind_trace, configure_logging, trace_id
 from postgres import PostgresModerationStorage
 from repositories import outbox, tasks
 from repositories.moderation import (
@@ -89,6 +90,9 @@ async def handle_event(
                         "Нет ожидающей задачи для объявления"
                     )
             record_result("completed", event)
+            logger.info(
+                "task_id=%s event_id=%s completed", event.task_id, event.event_id
+            )
         except ItemNotFoundError as exc:
             raise PermanentModerationError(str(exc)) from exc
         except (
@@ -149,16 +153,42 @@ async def send_to_dlq(
             "offset": msg.offset,
         },
     }
+    current = trace_id.get()
     await producer.send_and_wait(
-        DLQ_TOPIC, key=msg.key, value=json.dumps(payload).encode()
+        DLQ_TOPIC,
+        key=msg.key,
+        value=json.dumps(payload).encode(),
+        headers=[("trace_id", current.encode())] if current else [],
     )
     DLQ.inc()
+    logger.warning(
+        "Сообщение %s/%s отправлено в DLQ: %s", msg.partition, msg.offset, error
+    )
 
 
 async def process_message(
     pool: asyncpg.Pool,
     service: ModerationService,
     consumer: AIOKafkaConsumer,
+    producer: AIOKafkaProducer,
+    msg: ConsumerRecord,
+) -> None:
+    header = dict(msg.headers or ()).get("trace_id")
+    value = header.decode("ascii", errors="replace") if header else None
+    with bind_trace(value):
+        try:
+            await handle_message(pool, service, producer, msg)
+            # Подтверждаем только это сообщение после выхода из транзакции.
+            partition = TopicPartition(msg.topic, msg.partition)
+            await consumer.commit({partition: msg.offset + 1})
+        except Exception:
+            logger.exception("Ошибка обработки %s/%s", msg.partition, msg.offset)
+            raise
+
+
+async def handle_message(
+    pool: asyncpg.Pool,
+    service: ModerationService,
     producer: AIOKafkaProducer,
     msg: ConsumerRecord,
 ) -> None:
@@ -192,10 +222,6 @@ async def process_message(
                 record_result("failed", event if updated else None)
             else:
                 record_result("duplicate")
-
-    # Подтверждаем только это сообщение и только после выхода из транзакции.
-    partition = TopicPartition(msg.topic, msg.partition)
-    await consumer.commit({partition: msg.offset + 1})
 
 
 async def consume(
@@ -256,6 +282,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging("worker")
     start_http_server(WORKER_METRICS_PORT)
     asyncio.run(main())

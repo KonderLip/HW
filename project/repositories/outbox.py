@@ -7,23 +7,26 @@ from schemas import ModerationEvent
 from settings import REQUESTS_TOPIC
 
 
-async def add_event(connection: asyncpg.Connection, event: ModerationEvent) -> None:
+async def add_event(
+    connection: asyncpg.Connection, event: ModerationEvent, trace_id: str
+) -> None:
     await connection.execute(
         """
-        INSERT INTO outbox (event_id, topic, key, payload)
-        VALUES ($1, $2, $3, $4::jsonb)
+        INSERT INTO outbox (event_id, topic, key, payload, trace_id)
+        VALUES ($1, $2, $3, $4::jsonb, $5)
         """,
         event.event_id,
         REQUESTS_TOPIC,
         str(event.item_id),
         event.model_dump_json(),
+        trace_id,
     )
 
 
 async def get_unpublished(connection: asyncpg.Connection, limit: int):
     return await connection.fetch(
         """
-        SELECT id, topic, key, payload FROM outbox
+        SELECT id, topic, key, payload, trace_id, event_id FROM outbox
         WHERE published_at IS NULL
         ORDER BY id LIMIT $1
         FOR UPDATE SKIP LOCKED

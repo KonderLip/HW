@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
@@ -8,16 +9,19 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from cache import PredictionCache, create_redis
 from database import DatabaseUnavailable, create_pool
-from observability.middleware import MetricsMiddleware
+from observability.middleware import MetricsMiddleware, TraceMiddleware
+from observability.tracing import bind_trace, configure_logging
 from postgres import PostgresModerationStorage
 from repositories.moderation import ModerationRepository
 from routers.health import router as health_router
 from routers.moderation import router
-from services.moderation import ModelError
+from services.moderation import ModelBusy, ModelError, model_slots
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_logging("api")
+    app.state.model_slots = model_slots()
     async with create_pool() as pool, create_redis() as redis:
         app.state.pool = pool
         app.state.redis = redis
@@ -29,6 +33,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(MetricsMiddleware)
+app.add_middleware(TraceMiddleware)
 app.include_router(router)
 app.include_router(health_router)
 
@@ -49,9 +54,22 @@ async def database_unavailable(request: Request, exc: DatabaseUnavailable):
 async def model_error(request: Request, exc: ModelError):
     return JSONResponse(
         status_code=503,
+        headers={"Retry-After": "1"} if isinstance(exc, ModelBusy) else None,
         content={
             "detail": f"{exc}. Retry later or use /async_predict with an item_id."
         },
+    )
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, exc: Exception):
+    # Необработанные ошибки Starlette возвращает уже за пределами middleware.
+    with bind_trace(request.state.trace_id):
+        logging.getLogger(__name__).exception("Необработанная ошибка API", exc_info=exc)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"},
+        headers={"X-Request-ID": request.state.trace_id},
     )
 
 

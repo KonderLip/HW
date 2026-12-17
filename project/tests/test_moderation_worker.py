@@ -22,6 +22,7 @@ async def msg(connection, task_id):
         topic=row["topic"],
         key=row["key"].encode(),
         value=row["payload"].encode(),
+        headers=[("trace_id", b"worker-test")],
         partition=2,
         offset=42,
     )
@@ -163,6 +164,7 @@ async def test_dlq(
     assert service.predict.call_count == attempts
     assert sleep.await_count == attempts - 1
     producer.send_and_wait.assert_awaited_once()
+    assert producer.send_and_wait.await_args.kwargs["headers"] == msg.headers
     args, kwargs = producer.send_and_wait.await_args
     assert args == ("moderation.requests.dlq",)
     assert kwargs["key"] == msg.key

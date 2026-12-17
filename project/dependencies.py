@@ -14,9 +14,10 @@ def get_repository(request: Request) -> ModerationRepository:
 
 
 def get_moderation_service(
+    request: Request,
     repository: Annotated[ModerationRepository, Depends(get_repository)],
 ) -> ModerationService:
-    return ModerationService(repository)
+    return ModerationService(repository, request.app.state.model_slots)
 
 
 async def get_connection(request: Request) -> AsyncIterator[asyncpg.Connection]:

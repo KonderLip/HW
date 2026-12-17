@@ -25,6 +25,7 @@ async def test_async_predict(db_client, connection, item_id, monkeypatch):
     predict.assert_not_called()
 
     event = await connection.fetchrow("SELECT * FROM outbox")
+    assert event["trace_id"] == response.headers["X-Request-ID"]
     assert event["topic"] == "moderation.requests"
     assert event["key"] == str(item_id)
     assert event["published_at"] is None
@@ -58,7 +59,7 @@ async def test_invalid_body_or_content_type(db_client, data):
 
 @pytest.mark.integration
 async def test_rollback_on_outbox_failure(connection, item_id, monkeypatch):
-    async def broken_insert(connection, event):
+    async def broken_insert(connection, event, trace_id):
         assert (
             await connection.fetchval(
                 "SELECT id FROM moderation_results WHERE id = $1", event.task_id

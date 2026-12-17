@@ -9,6 +9,7 @@ from prometheus_client import start_http_server
 from database import acquire, create_pool
 from jobs.kafka import kafka_producer
 from observability.metrics import OUTBOX_AGE, OUTBOX_SIZE
+from observability.tracing import bind_trace, configure_logging
 from repositories import outbox
 
 logger = logging.getLogger(__name__)
@@ -20,10 +21,22 @@ async def publish_batch(
     async with acquire(pool) as connection, connection.transaction():
         rows = await outbox.get_unpublished(connection, limit)
         for row in rows:
-            # asyncpg возвращает JSONB строкой, сериализовать повторно не нужно.
-            await producer.send_and_wait(
-                row["topic"], key=row["key"].encode(), value=row["payload"].encode()
-            )
+            with bind_trace(row["trace_id"]) as current:
+                try:
+                    await producer.send_and_wait(
+                        row["topic"],
+                        key=row["key"].encode(),
+                        value=row["payload"].encode(),
+                        headers=[("trace_id", current.encode())],
+                    )
+                except (KafkaError, OSError):
+                    logger.exception(
+                        "Не удалось отправить event_id=%s", row["event_id"]
+                    )
+                    raise
+                logger.info(
+                    "Опубликовано в %s event_id=%s", row["topic"], row["event_id"]
+                )
 
         if rows:
             await outbox.mark_published(connection, [row["id"] for row in rows])
@@ -69,7 +82,7 @@ async def main():
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging("relay")
     start_http_server(8002)
     try:
         asyncio.run(main())

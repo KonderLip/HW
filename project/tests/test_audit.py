@@ -17,15 +17,18 @@ async def test_audit(db_client, item_id, logs_dir, endpoint):
             category=2,
             images_qty=0,
         )
+    ids = []
     for _ in range(2):
         response = await db_client.post(endpoint, json=body)
+        ids.append(response.headers["X-Request-ID"])
         assert response.status_code == 200
         assert response.json() is False
 
     lines = (logs_dir / "predictions.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
-    for line in lines:
+    for line, request_id in zip(lines, ids, strict=True):
         record = json.loads(line)
+        assert record.pop("trace_id") == request_id
         assert datetime.fromisoformat(record.pop("timestamp")).tzinfo is not None
         assert record == {"item_id": item_id, "result": False, "endpoint": endpoint}
 

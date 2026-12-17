@@ -79,6 +79,9 @@ async def connection(pool):
 @pytest.fixture
 async def client(monkeypatch):
     monkeypatch.setattr(
+        app.state, "model_slots", moderation.model_slots(), raising=False
+    )
+    monkeypatch.setattr(
         app.state, "repository", Mock(spec=ModerationRepository), raising=False
     )
     async with AsyncClient(

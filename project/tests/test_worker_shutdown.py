@@ -32,7 +32,11 @@ async def test_shutdown_during_prediction(
 
     raw = await connection.fetchval("SELECT payload FROM outbox")
     msg = SimpleNamespace(
-        topic="moderation.requests", partition=1, offset=8, value=raw.encode()
+        topic="moderation.requests",
+        partition=1,
+        offset=8,
+        headers=[],
+        value=raw.encode(),
     )
     partition = TopicPartition(msg.topic, msg.partition)
     consumer.getmany.side_effect = [{partition: [msg]}]

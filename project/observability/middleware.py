@@ -1,8 +1,10 @@
 from time import perf_counter
 
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from observability.metrics import HTTP_DURATION, HTTP_REQUESTS, IN_FLIGHT
+from observability.tracing import bind_trace
 
 EXCLUDED = {"/metrics", "/health/live", "/health/ready"}
 
@@ -45,3 +47,23 @@ class MetricsMiddleware:
             if not finished:
                 status = 500
                 record()
+
+
+class TraceMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        with bind_trace(Headers(scope=scope).get("x-request-id")) as current:
+            scope.setdefault("state", {})["trace_id"] = current
+
+            async def send_response(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    MutableHeaders(scope=message)["X-Request-ID"] = current
+                await send(message)
+
+            await self.app(scope, receive, send_response)

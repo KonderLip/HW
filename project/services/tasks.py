@@ -1,10 +1,14 @@
+import logging
 from uuid import uuid4
 
 import asyncpg
 
+from observability.tracing import trace_id
 from repositories import outbox, tasks
 from repositories.moderation import ItemNotFoundError
 from schemas import ModerationEvent
+
+logger = logging.getLogger(__name__)
 
 
 async def enqueue(connection: asyncpg.Connection, item_id: int) -> int:
@@ -19,5 +23,11 @@ async def enqueue(connection: asyncpg.Connection, item_id: int) -> int:
             item_id=item_id,
             created_at=task["created_at"],
         )
-        await outbox.add_event(connection, event)
-        return task["id"]
+        await outbox.add_event(connection, event, trace_id.get() or event.event_id.hex)
+
+    logger.info(
+        "POST /async_predict task_id=%s event_id=%s pending",
+        event.task_id,
+        event.event_id,
+    )
+    return event.task_id
