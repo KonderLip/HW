@@ -1,0 +1,48 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 5s
+
+tests:
+  - name: Both windows exceed the threshold
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="api",method="POST",path="/simple_predict",status="200"}'
+        values: '0+900x60'
+      - series: 'http_requests_total{job="api",method="POST",path="/simple_predict",status="503"}'
+        values: '0+100x60'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: SimplePredictErrorBudgetBurn
+        exp_alerts: [ ]
+      - eval_time: 1h
+        alertname: SimplePredictErrorBudgetBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "Быстро расходуется бюджет ошибок /simple_predict"
+              description: "Доля 5xx выше 7,2% одновременно за час и за пять минут."
+
+  - name: Short spike only
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="api",method="POST",path="/simple_predict",status="200"}'
+        values: '0+900x60'
+      - series: 'http_requests_total{job="api",method="POST",path="/simple_predict",status="503"}'
+        values: '0+0x54 100+100x5'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: SimplePredictErrorBudgetBurn
+        exp_alerts: [ ]
+
+  - name: The error rate has recovered
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="api",method="POST",path="/simple_predict",status="200"}'
+        values: '0+900x60'
+      - series: 'http_requests_total{job="api",method="POST",path="/simple_predict",status="503"}'
+        values: '0+100x53 5300+0x6'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: SimplePredictErrorBudgetBurn
+        exp_alerts: [ ]
